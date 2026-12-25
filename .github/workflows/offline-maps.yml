@@ -1,0 +1,228 @@
+# Cuts one offline map file per state from the Protomaps daily planet
+# build (OpenStreetMap data) and puts them on the release "maps", with a
+# states.json list the FindMap app reads.
+name: Offline maps
+
+on:
+  schedule:
+    - cron: "41 8 4 * *"   # the 4th of every month
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "ALL, or state codes like CA,AZ"
+        default: "ALL"
+      maxzoom:
+        description: "Most detailed zoom (14 = street level; each level up about doubles the size)"
+        default: "14"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: offline-maps
+  cancel-in-progress: false
+
+env:
+  TAG: maps
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.find.outputs.build }}
+      states: ${{ steps.list.outputs.states }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the newest Protomaps build
+        id: find
+        run: |
+          for i in $(seq 0 14); do
+            d=$(date -u -d "-$i day" +%Y%m%d)
+            if curl -sfI "https://build.protomaps.com/$d.pmtiles" >/dev/null; then
+              echo "build=$d" >> "$GITHUB_OUTPUT"
+              echo "Using Protomaps build $d"
+              exit 0
+            fi
+          done
+          echo "::error::No Protomaps daily build found in the last 14 days"
+          exit 1
+
+      - name: Pick the states
+        id: list
+        env:
+          WANT: ${{ inputs.states || 'ALL' }}
+        run: |
+          if [ "$(echo "$WANT" | tr 'a-z' 'A-Z')" = "ALL" ]; then
+            states=$(jq -c '[.features[].properties.code]' states.geojson)
+          else
+            states=$(echo "$WANT" | tr 'a-z' 'A-Z' | tr -d ' ' | jq -Rc 'split(",") | map(select(length > 0))')
+          fi
+          echo "states=$states" >> "$GITHUB_OUTPUT"
+          echo "States: $states"
+
+      - name: Make sure the release exists
+        run: |
+          gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "$REPO" --title "Offline maps" --latest \
+              --notes "State map files for FindMap. Map data © OpenStreetMap contributors (ODbL). Map design © Protomaps."
+
+  cut:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        state: ${{ fromJson(needs.setup.outputs.states) }}
+    env:
+      STATE: ${{ matrix.state }}
+      BUILD: ${{ needs.setup.outputs.build }}
+      MAXZOOM: ${{ inputs.maxzoom || '14' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pmtiles tool
+        run: |
+          gh release download -R protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' -O pmtiles.tgz
+          tar -xzf pmtiles.tgz pmtiles
+          sudo mv pmtiles /usr/local/bin/
+          pmtiles version
+
+      - name: Cut ${{ matrix.state }}
+        run: |
+          jq --arg c "$STATE" '{type: "FeatureCollection", features: [.features[] | select(.properties.code == $c)]}' \
+            states.geojson > region.geojson
+          if [ "$(jq '.features | length' region.geojson)" != "1" ]; then
+            echo "::error::Unknown state code $STATE"
+            exit 1
+          fi
+          # GitHub release files must be under 2 GiB: one zoom level less
+          # if a state comes out too big.
+          z=$MAXZOOM
+          while :; do
+            rm -f "$STATE.pmtiles"
+            pmtiles extract "https://build.protomaps.com/$BUILD.pmtiles" "$STATE.pmtiles" \
+              --region=region.geojson --maxzoom="$z" --download-threads=8
+            size=$(stat -c %s "$STATE.pmtiles")
+            echo "$STATE at zoom $z: $((size / 1048576)) MB"
+            [ "$size" -lt 2000000000 ] && break
+            z=$((z - 1))
+            if [ "$z" -lt 12 ]; then
+              echo "::error::$STATE is too big even at zoom 12"
+              exit 1
+            fi
+          done
+          echo "ZOOM=$z" >> "$GITHUB_ENV"
+
+      - name: Upload ${{ matrix.state }}
+        run: |
+          # Upload under a temporary name, then swap, so the old file stays
+          # downloadable until the new one is complete.
+          mv "$STATE.pmtiles" "$STATE-next.pmtiles"
+          gh release upload "$TAG" "$STATE-next.pmtiles" -R "$REPO" --clobber
+          assets=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets')
+          old=$(echo "$assets" | jq -r --arg n "$STATE.pmtiles" '.[] | select(.name == $n) | .id')
+          new=$(echo "$assets" | jq -r --arg n "$STATE-next.pmtiles" '.[] | select(.name == $n) | .id')
+          [ -n "$old" ] && gh api -X DELETE "repos/$REPO/releases/assets/$old"
+          gh api -X PATCH "repos/$REPO/releases/assets/$new" \
+            -f name="$STATE.pmtiles" -f label="$BUILD z$ZOOM" >/dev/null
+          echo "$STATE uploaded ($BUILD, zoom $ZOOM)"
+
+  publish:
+    needs: [setup, cut]
+    if: always() && needs.setup.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write states.json
+        run: |
+          gh api "repos/$REPO/releases/tags/$TAG" > release.json
+          cat > make_manifest.py <<'PY'
+          """Builds states.json (the list the FindMap app reads) from the files on
+          the "maps" release, and writes a summary for the GitHub run page.
+
+          usage: make_manifest.py release.json states.geojson states.json SUMMARY
+          """
+          import datetime
+          import json
+          import sys
+
+
+          def main(release_path, regions_path, out_path, summary_path):
+              with open(release_path) as f:
+                  release = json.load(f)
+              with open(regions_path) as f:
+                  regions = {
+                      feature["properties"]["code"]: feature["properties"]
+                      for feature in json.load(f)["features"]
+                  }
+
+              states, leftovers = [], []
+              for asset in release.get("assets", []):
+                  name = asset["name"]
+                  if name.endswith("-next.pmtiles"):
+                      leftovers.append(name)
+                      continue
+                  if not name.endswith(".pmtiles"):
+                      continue
+                  code = name[: -len(".pmtiles")]
+                  region = regions.get(code)
+                  if not region:
+                      continue
+                  # The label is "20261201 z14": the build and the zoom.
+                  label = (asset.get("label") or "").split()
+                  build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                  zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
+                  states.append({
+                      "code": code,
+                      "name": region["name"],
+                      "bytes": asset["size"],
+                      "build": build,
+                      "maxzoom": zoom,
+                      "bbox": region["bbox"],
+                  })
+
+              states.sort(key=lambda s: s["name"])
+              manifest = {
+                  "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                  "source": "Protomaps basemap; map data © OpenStreetMap contributors (ODbL)",
+                  "states": states,
+              }
+              with open(out_path, "w") as f:
+                  json.dump(manifest, f, separators=(",", ":"))
+
+              missing = sorted(set(regions) - {s["code"] for s in states})
+              total = sum(s["bytes"] for s in states)
+              lines = [
+                  "## Offline maps",
+                  "",
+                  f"{len(states)} states on the release, {total / 1e9:.1f} GB in all.",
+                  "",
+                  "| State | Size | Map of | Zoom |",
+                  "|---|---|---|---|",
+              ]
+              lines += [
+                  f"| {s['name']} | {s['bytes'] / 1e6:.0f} MB | {s['build']} | {s['maxzoom']} |"
+                  for s in states
+              ]
+              if missing:
+                  lines += ["", "**Not on the release yet:** " + ", ".join(missing)]
+              if leftovers:
+                  lines += ["", "**Unfinished uploads (rerun those states):** " + ", ".join(leftovers)]
+              text = "\n".join(lines) + "\n"
+              print(text)
+              if summary_path:
+                  with open(summary_path, "a") as f:
+                      f.write(text)
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
+          python3 -I make_manifest.py release.json states.geojson states.json "$GITHUB_STEP_SUMMARY"
+          gh release upload "$TAG" states.json -R "$REPO" --clobber
