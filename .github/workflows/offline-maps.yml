@@ -1,16 +1,24 @@
-# For each state: an offline map file (cut from the Protomaps daily
+# Offline maps for FindMap, one area at a time (the US, or a continent).
+# For each region: an offline map file (cut from the Protomaps daily
 # planet build) and offline directions (Valhalla routing tiles built from
-# the Geofabrik OpenStreetMap download). Both go on the release "maps",
-# with a states.json list the FindMap app reads.
+# the Geofabrik OpenStreetMap download). The US goes on the release
+# "maps", each continent on "maps-<area>"; states.json on "maps" lists
+# everything for the app.
 name: Offline maps
 
 on:
   schedule:
-    - cron: "41 8 4 * *"   # the 4th of every month
+    # One area a day, the 4th to the 12th of each month (see "Pick the area").
+    - cron: "41 8 4-12 * *"
   workflow_dispatch:
     inputs:
+      area:
+        description: "Area"
+        type: choice
+        options: [us, north-america, central-america, south-america, europe, asia, africa, australia-oceania, russia]
+        default: us
       states:
-        description: "ALL, or state codes like CA,AZ"
+        description: "ALL, or region codes like CA,AZ (US) or bayern,malta"
         default: "ALL"
       maxzoom:
         description: "Most detailed zoom (14 = street level; each level up about doubles the size)"
@@ -28,11 +36,13 @@ permissions:
   contents: write
 
 concurrency:
-  group: offline-maps
+  # Two runs for the same area wait for each other; different areas can
+  # run side by side.
+  group: offline-maps-${{ inputs.area || github.run_id }}
   cancel-in-progress: false
 
 env:
-  TAG: maps
+  LIST_TAG: maps
   GH_TOKEN: ${{ github.token }}
   REPO: ${{ github.repository }}
 
@@ -41,9 +51,283 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.find.outputs.build }}
+      area: ${{ steps.area.outputs.area }}
+      release: ${{ steps.area.outputs.release }}
       states: ${{ steps.list.outputs.states }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: Write the helper scripts
+        run: |
+          cat > select_regions.py <<'PY'
+          """Picks the regions for one area (a continent) from Geofabrik's index and
+          writes regions-<area>.geojson: one feature per downloadable region, with
+          code, name, group, country, release, pbf and bbox.
+
+          A country whose OpenStreetMap file is bigger than SPLIT_BYTES is split
+          into its Geofabrik sub-regions (Germany into its states, and so on), so
+          each download stays a sensible size and fits GitHub's 2 GiB file limit.
+
+          usage: select_regions.py AREA index-v1.json states.geojson OUT.geojson
+          """
+          import concurrent.futures
+          import json
+          import sys
+          import urllib.request
+
+          SPLIT_BYTES = 600 * 1024 * 1024
+          AREAS = {
+              # area: (the countries, as Geofabrik ids or "children of" a continent, shown as)
+              "north-america": (["canada", "greenland", "mexico"], "North America"),
+              "central-america": ("central-america", "Central America"),
+              "south-america": ("south-america", "South America"),
+              "europe": ("europe", "Europe"),
+              "asia": ("asia", "Asia"),
+              "africa": ("africa", "Africa"),
+              "australia-oceania": ("australia-oceania", "Australia and Oceania"),
+              # Russia is its own top level at Geofabrik; its parts are the federal districts.
+              "russia": (["russia"], "Russia"),
+          }
+
+
+          def pbf_size(url):
+              request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "FindMap offline maps"})
+              for _ in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return int(response.headers.get("Content-Length") or 0)
+                  except Exception:
+                      pass
+              return 0
+
+
+          def bbox(geometry):
+              """[west, south, east, north]; west > east when it crosses 180°."""
+              polys = geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
+              xs = [x for poly in polys for ring in poly for x, _ in ring]
+              ys = [y for poly in polys for ring in poly for _, y in ring]
+              west, east = min(xs), max(xs)
+              if east - west > 300:
+                  # Crosses the 180° line (Fiji, Chukotka…): the box is the part
+                  # from the most western positive longitude round to the most
+                  # eastern negative one.
+                  positives = [x for x in xs if x >= 0]
+                  negatives = [x for x in xs if x < 0]
+                  west, east = min(positives), max(negatives)
+              r = lambda v: round(v, 3)
+              return [r(west), r(min(ys)), r(east), r(max(ys))]
+
+
+          def code_for(geofabrik_id):
+              return geofabrik_id.replace("/", "-")
+
+
+          def main(area, index_path, states_path, out_path):
+              if area == "us":
+                  with open(states_path) as f:
+                      states = json.load(f)
+                  features = []
+                  for feature in states["features"]:
+                      p = feature["properties"]
+                      slug = p["name"].lower().replace(" ", "-")
+                      features.append({
+                          "type": "Feature",
+                          "properties": {
+                              "code": p["code"], "name": p["name"], "group": "United States",
+                              "country": "United States", "release": "maps", "bbox": p["bbox"],
+                              "pbf": f"https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf",
+                          },
+                          "geometry": feature["geometry"],
+                      })
+                  write(out_path, features)
+                  return
+
+              starts, group = AREAS[area]
+              with open(index_path) as f:
+                  index = json.load(f)["features"]
+              by_id = {feature["properties"]["id"]: feature for feature in index}
+              children = {}
+              for feature in index:
+                  parent = feature["properties"].get("parent")
+                  if parent:
+                      children.setdefault(parent, []).append(feature["properties"]["id"])
+
+              # The countries: the ones listed, or every child of the continent.
+              first = list(starts) if isinstance(starts, list) else sorted(children.get(starts, []))
+              first = [i for i in first if i in by_id]
+
+              sizes = {}
+
+              def sizes_for(ids):
+                  todo = [i for i in ids if i not in sizes and by_id[i]["properties"].get("urls", {}).get("pbf")]
+                  with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                      for i, size in zip(todo, pool.map(lambda i: pbf_size(by_id[i]["properties"]["urls"]["pbf"]), todo)):
+                          sizes[i] = size
+
+              chosen = []
+
+              def visit(region_id, country):
+                  sizes_for([region_id])
+                  kids = sorted(children.get(region_id, []))
+                  if sizes.get(region_id, 0) > SPLIT_BYTES and kids:
+                      sizes_for(kids)
+                      for kid in kids:
+                          visit(kid, country)
+                  elif by_id[region_id]["properties"].get("urls", {}).get("pbf"):
+                      chosen.append((region_id, country))
+
+              for country_id in first:
+                  visit(country_id, by_id[country_id]["properties"]["name"])
+
+              features = []
+              for region_id, country in chosen:
+                  source = by_id[region_id]
+                  p = source["properties"]
+                  name = p["name"] if p["name"] == country else f"{p['name']}, {country}"
+                  features.append({
+                      "type": "Feature",
+                      "properties": {
+                          "code": code_for(region_id), "name": name, "group": group, "country": country,
+                          "release": f"maps-{area}", "bbox": bbox(source["geometry"]),
+                          "pbf": p["urls"]["pbf"], "osmBytes": sizes.get(region_id, 0),
+                      },
+                      "geometry": source["geometry"],
+                  })
+              write(out_path, features)
+              print(f"{area}: {len(features)} regions")
+              for f_ in features:
+                  print(f"  {f_['properties']['code']}: {f_['properties']['name']} ({f_['properties']['osmBytes'] // 1048576} MB)")
+
+
+          def write(path, features):
+              with open(path, "w") as f:
+                  json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
+          cat > make_manifest.py <<'PY'
+          """Builds states.json (the list the FindMap app reads) from the files on
+          every maps release (maps = United States, maps-europe, …), and writes a
+          summary for the GitHub run page.
+
+          usage: make_manifest.py releases.json regions-dir states.json SUMMARY
+          """
+          import datetime
+          import glob
+          import json
+          import os
+          import sys
+
+
+          def main(releases_path, regions_dir, out_path, summary_path):
+              with open(releases_path) as f:
+                  releases = json.load(f)
+              # gh api --paginate --slurp gives a list of pages.
+              if releases and isinstance(releases[0], list):
+                  releases = [r for page in releases for r in page]
+
+              regions = {}
+              for path in sorted(glob.glob(os.path.join(regions_dir, "regions-*.geojson"))):
+                  with open(path) as f:
+                      for feature in json.load(f)["features"]:
+                          regions[feature["properties"]["code"]] = feature["properties"]
+
+              entries, leftovers = {}, []
+              for release in releases:
+                  tag = release.get("tag_name", "")
+                  if tag != "maps" and not tag.startswith("maps-"):
+                      continue
+                  routing = {}
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
+                          leftovers.append(name)
+                          continue
+                      if name.endswith("-routing.deflate"):
+                          # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 3 and label[2].isdigit():
+                              routing[name[: -len("-routing.deflate")]] = {
+                                  "bytes": asset["size"], "tarBytes": int(label[2]),
+                                  "build": label[0], "engine": label[1].lstrip("v"),
+                              }
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles"):
+                          continue
+                      code = name[: -len(".pmtiles")]
+                      region = regions.get(code)
+                      if not region or region.get("release", "maps") != tag:
+                          continue
+                      # Label "20261201 z14": the build and the zoom.
+                      label = (asset.get("label") or "").split()
+                      build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                      zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": asset["size"],
+                          "build": build, "maxzoom": zoom, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      entries[code] = entry
+
+              states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
+              manifest = {
+                  "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                  "source": "Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
+                  "states": states,
+              }
+              with open(out_path, "w") as f:
+                  json.dump(manifest, f, separators=(",", ":"))
+
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
+              lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
+              for group in sorted({s["group"] for s in states}):
+                  in_group = [s for s in states if s["group"] == group]
+                  with_directions = sum(1 for s in in_group if "routing" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions")
+              missing = sorted(code for code, region in regions.items() if code not in entries)
+              if missing:
+                  lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
+              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              if no_directions:
+                  lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
+              if leftovers:
+                  lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
+              text = "\n".join(lines) + "\n"
+              print(text)
+              if summary_path:
+                  with open(summary_path, "a") as f:
+                      f.write(text)
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
+
+      - name: Pick the area
+        id: area
+        env:
+          CHOSEN: ${{ inputs.area }}
+        run: |
+          area="$CHOSEN"
+          if [ -z "$area" ]; then
+            # Scheduled: the day of the month picks the area.
+            case "$(date -u +%-d)" in
+              4) area=us ;; 5) area=north-america ;; 6) area=central-america ;;
+              7) area=south-america ;; 8) area=europe ;; 9) area=asia ;;
+              10) area=africa ;; 11) area=australia-oceania ;; 12) area=russia ;;
+              *) area=us ;;
+            esac
+          fi
+          if [ "$area" = us ]; then release=maps; else release="maps-$area"; fi
+          echo "area=$area" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "Area: $area (release $release)"
 
       - name: Find the newest Protomaps build
         id: find
@@ -59,24 +343,46 @@ jobs:
           echo "::error::No Protomaps daily build found in the last 14 days"
           exit 1
 
-      - name: Pick the states
+      - name: Make sure the releases exist
+        env:
+          RELEASE: ${{ steps.area.outputs.release }}
+        run: |
+          for tag in "$LIST_TAG" "$RELEASE"; do
+            gh release view "$tag" -R "$REPO" >/dev/null 2>&1 || \
+              gh release create "$tag" -R "$REPO" --title "Offline maps ($tag)" $( [ "$tag" = "$LIST_TAG" ] && echo --latest ) \
+                --notes "Offline map and directions files for FindMap. Map data © OpenStreetMap contributors (ODbL). Map design © Protomaps."
+          done
+
+      - name: Make the region list
+        env:
+          AREA: ${{ steps.area.outputs.area }}
+        run: |
+          if [ "$AREA" != us ]; then
+            curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o index.json https://download.geofabrik.de/index-v1.json
+          fi
+          python3 -I select_regions.py "$AREA" index.json states.geojson "regions-$AREA.geojson"
+          gh release upload "$LIST_TAG" "regions-$AREA.geojson" -R "$REPO" --clobber
+
+      - name: Pick the regions
         id: list
         env:
+          AREA: ${{ steps.area.outputs.area }}
           WANT: ${{ inputs.states || 'ALL' }}
         run: |
           if [ "$(echo "$WANT" | tr 'a-z' 'A-Z')" = "ALL" ]; then
-            states=$(jq -c '[.features[].properties.code]' states.geojson)
-          else
+            states=$(jq -c '[.features[].properties.code]' "regions-$AREA.geojson")
+          elif [ "$AREA" = us ]; then
             states=$(echo "$WANT" | tr 'a-z' 'A-Z' | tr -d ' ' | jq -Rc 'split(",") | map(select(length > 0))')
+          else
+            states=$(echo "$WANT" | tr -d ' ' | jq -Rc 'split(",") | map(select(length > 0))')
+          fi
+          count=$(echo "$states" | jq length)
+          if [ "$count" -gt 256 ]; then
+            echo "::error::$count regions is more than GitHub's 256 jobs in one run: pick fewer regions"
+            exit 1
           fi
           echo "states=$states" >> "$GITHUB_OUTPUT"
-          echo "States: $states"
-
-      - name: Make sure the release exists
-        run: |
-          gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || \
-            gh release create "$TAG" -R "$REPO" --title "Offline maps" --latest \
-              --notes "State map files for FindMap. Map data © OpenStreetMap contributors (ODbL). Map design © Protomaps."
+          echo "$count regions: $states"
 
   cut:
     needs: setup
@@ -91,9 +397,263 @@ jobs:
     env:
       STATE: ${{ matrix.state }}
       BUILD: ${{ needs.setup.outputs.build }}
+      AREA: ${{ needs.setup.outputs.area }}
+      TAG: ${{ needs.setup.outputs.release }}
       MAXZOOM: ${{ inputs.maxzoom || '14' }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: Write the helper scripts
+        run: |
+          cat > select_regions.py <<'PY'
+          """Picks the regions for one area (a continent) from Geofabrik's index and
+          writes regions-<area>.geojson: one feature per downloadable region, with
+          code, name, group, country, release, pbf and bbox.
+
+          A country whose OpenStreetMap file is bigger than SPLIT_BYTES is split
+          into its Geofabrik sub-regions (Germany into its states, and so on), so
+          each download stays a sensible size and fits GitHub's 2 GiB file limit.
+
+          usage: select_regions.py AREA index-v1.json states.geojson OUT.geojson
+          """
+          import concurrent.futures
+          import json
+          import sys
+          import urllib.request
+
+          SPLIT_BYTES = 600 * 1024 * 1024
+          AREAS = {
+              # area: (the countries, as Geofabrik ids or "children of" a continent, shown as)
+              "north-america": (["canada", "greenland", "mexico"], "North America"),
+              "central-america": ("central-america", "Central America"),
+              "south-america": ("south-america", "South America"),
+              "europe": ("europe", "Europe"),
+              "asia": ("asia", "Asia"),
+              "africa": ("africa", "Africa"),
+              "australia-oceania": ("australia-oceania", "Australia and Oceania"),
+              # Russia is its own top level at Geofabrik; its parts are the federal districts.
+              "russia": (["russia"], "Russia"),
+          }
+
+
+          def pbf_size(url):
+              request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "FindMap offline maps"})
+              for _ in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return int(response.headers.get("Content-Length") or 0)
+                  except Exception:
+                      pass
+              return 0
+
+
+          def bbox(geometry):
+              """[west, south, east, north]; west > east when it crosses 180°."""
+              polys = geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
+              xs = [x for poly in polys for ring in poly for x, _ in ring]
+              ys = [y for poly in polys for ring in poly for _, y in ring]
+              west, east = min(xs), max(xs)
+              if east - west > 300:
+                  # Crosses the 180° line (Fiji, Chukotka…): the box is the part
+                  # from the most western positive longitude round to the most
+                  # eastern negative one.
+                  positives = [x for x in xs if x >= 0]
+                  negatives = [x for x in xs if x < 0]
+                  west, east = min(positives), max(negatives)
+              r = lambda v: round(v, 3)
+              return [r(west), r(min(ys)), r(east), r(max(ys))]
+
+
+          def code_for(geofabrik_id):
+              return geofabrik_id.replace("/", "-")
+
+
+          def main(area, index_path, states_path, out_path):
+              if area == "us":
+                  with open(states_path) as f:
+                      states = json.load(f)
+                  features = []
+                  for feature in states["features"]:
+                      p = feature["properties"]
+                      slug = p["name"].lower().replace(" ", "-")
+                      features.append({
+                          "type": "Feature",
+                          "properties": {
+                              "code": p["code"], "name": p["name"], "group": "United States",
+                              "country": "United States", "release": "maps", "bbox": p["bbox"],
+                              "pbf": f"https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf",
+                          },
+                          "geometry": feature["geometry"],
+                      })
+                  write(out_path, features)
+                  return
+
+              starts, group = AREAS[area]
+              with open(index_path) as f:
+                  index = json.load(f)["features"]
+              by_id = {feature["properties"]["id"]: feature for feature in index}
+              children = {}
+              for feature in index:
+                  parent = feature["properties"].get("parent")
+                  if parent:
+                      children.setdefault(parent, []).append(feature["properties"]["id"])
+
+              # The countries: the ones listed, or every child of the continent.
+              first = list(starts) if isinstance(starts, list) else sorted(children.get(starts, []))
+              first = [i for i in first if i in by_id]
+
+              sizes = {}
+
+              def sizes_for(ids):
+                  todo = [i for i in ids if i not in sizes and by_id[i]["properties"].get("urls", {}).get("pbf")]
+                  with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                      for i, size in zip(todo, pool.map(lambda i: pbf_size(by_id[i]["properties"]["urls"]["pbf"]), todo)):
+                          sizes[i] = size
+
+              chosen = []
+
+              def visit(region_id, country):
+                  sizes_for([region_id])
+                  kids = sorted(children.get(region_id, []))
+                  if sizes.get(region_id, 0) > SPLIT_BYTES and kids:
+                      sizes_for(kids)
+                      for kid in kids:
+                          visit(kid, country)
+                  elif by_id[region_id]["properties"].get("urls", {}).get("pbf"):
+                      chosen.append((region_id, country))
+
+              for country_id in first:
+                  visit(country_id, by_id[country_id]["properties"]["name"])
+
+              features = []
+              for region_id, country in chosen:
+                  source = by_id[region_id]
+                  p = source["properties"]
+                  name = p["name"] if p["name"] == country else f"{p['name']}, {country}"
+                  features.append({
+                      "type": "Feature",
+                      "properties": {
+                          "code": code_for(region_id), "name": name, "group": group, "country": country,
+                          "release": f"maps-{area}", "bbox": bbox(source["geometry"]),
+                          "pbf": p["urls"]["pbf"], "osmBytes": sizes.get(region_id, 0),
+                      },
+                      "geometry": source["geometry"],
+                  })
+              write(out_path, features)
+              print(f"{area}: {len(features)} regions")
+              for f_ in features:
+                  print(f"  {f_['properties']['code']}: {f_['properties']['name']} ({f_['properties']['osmBytes'] // 1048576} MB)")
+
+
+          def write(path, features):
+              with open(path, "w") as f:
+                  json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
+          cat > make_manifest.py <<'PY'
+          """Builds states.json (the list the FindMap app reads) from the files on
+          every maps release (maps = United States, maps-europe, …), and writes a
+          summary for the GitHub run page.
+
+          usage: make_manifest.py releases.json regions-dir states.json SUMMARY
+          """
+          import datetime
+          import glob
+          import json
+          import os
+          import sys
+
+
+          def main(releases_path, regions_dir, out_path, summary_path):
+              with open(releases_path) as f:
+                  releases = json.load(f)
+              # gh api --paginate --slurp gives a list of pages.
+              if releases and isinstance(releases[0], list):
+                  releases = [r for page in releases for r in page]
+
+              regions = {}
+              for path in sorted(glob.glob(os.path.join(regions_dir, "regions-*.geojson"))):
+                  with open(path) as f:
+                      for feature in json.load(f)["features"]:
+                          regions[feature["properties"]["code"]] = feature["properties"]
+
+              entries, leftovers = {}, []
+              for release in releases:
+                  tag = release.get("tag_name", "")
+                  if tag != "maps" and not tag.startswith("maps-"):
+                      continue
+                  routing = {}
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
+                          leftovers.append(name)
+                          continue
+                      if name.endswith("-routing.deflate"):
+                          # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 3 and label[2].isdigit():
+                              routing[name[: -len("-routing.deflate")]] = {
+                                  "bytes": asset["size"], "tarBytes": int(label[2]),
+                                  "build": label[0], "engine": label[1].lstrip("v"),
+                              }
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles"):
+                          continue
+                      code = name[: -len(".pmtiles")]
+                      region = regions.get(code)
+                      if not region or region.get("release", "maps") != tag:
+                          continue
+                      # Label "20261201 z14": the build and the zoom.
+                      label = (asset.get("label") or "").split()
+                      build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                      zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": asset["size"],
+                          "build": build, "maxzoom": zoom, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      entries[code] = entry
+
+              states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
+              manifest = {
+                  "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                  "source": "Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
+                  "states": states,
+              }
+              with open(out_path, "w") as f:
+                  json.dump(manifest, f, separators=(",", ":"))
+
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
+              lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
+              for group in sorted({s["group"] for s in states}):
+                  in_group = [s for s in states if s["group"] == group]
+                  with_directions = sum(1 for s in in_group if "routing" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions")
+              missing = sorted(code for code, region in regions.items() if code not in entries)
+              if missing:
+                  lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
+              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              if no_directions:
+                  lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
+              if leftovers:
+                  lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
+              text = "\n".join(lines) + "\n"
+              print(text)
+              if summary_path:
+                  with open(summary_path, "a") as f:
+                      f.write(text)
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
 
       - name: Install the pmtiles tool
         run: |
@@ -104,14 +664,15 @@ jobs:
 
       - name: Cut ${{ matrix.state }}
         run: |
-          jq --arg c "$STATE" '{type: "FeatureCollection", features: [.features[] | select(.properties.code == $c)]}' \
-            states.geojson > region.geojson
+          gh release download "$LIST_TAG" -R "$REPO" -p "regions-$AREA.geojson" --clobber
+          jq --arg c "$STATE" '{type: "FeatureCollection", features: [.features[] | select(.properties.code == $c) | {type, properties: {code: .properties.code}, geometry}]}' \
+            "regions-$AREA.geojson" > region.geojson
           if [ "$(jq '.features | length' region.geojson)" != "1" ]; then
-            echo "::error::Unknown state code $STATE"
+            echo "::error::Unknown region code $STATE in $AREA"
             exit 1
           fi
           # GitHub release files must be under 2 GiB: one zoom level less
-          # if a state comes out too big.
+          # if a region comes out too big.
           z=$MAXZOOM
           while :; do
             rm -f "$STATE.pmtiles"
@@ -143,108 +704,277 @@ jobs:
           echo "$STATE uploaded ($BUILD, zoom $ZOOM)"
 
       - name: Update the list for the app
-        # Right away, so FindMap sees this state without waiting for the
+        # Right away, so FindMap sees this region without waiting for the
         # slowest one (the publish job at the end writes it again).
         continue-on-error: true
         run: |
-          gh api "repos/$REPO/releases/tags/$TAG" > release.json
+          mkdir -p regions
+          gh release download "$LIST_TAG" -R "$REPO" -p 'regions-*.geojson' -D regions --clobber || true
+          # The US list always comes from states.geojson in the repo.
+          python3 -I select_regions.py us - states.geojson regions/regions-us.geojson
+          gh api "repos/$REPO/releases?per_page=100" --paginate --slurp > releases.json
+          python3 -I make_manifest.py releases.json regions states.json ""
+          gh release upload "$LIST_TAG" states.json -R "$REPO" --clobber
+
+  directions:
+    needs: setup
+    if: (inputs.parts || 'both') != 'maps'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        state: ${{ fromJson(needs.setup.outputs.states) }}
+    env:
+      STATE: ${{ matrix.state }}
+      AREA: ${{ needs.setup.outputs.area }}
+      TAG: ${{ needs.setup.outputs.release }}
+      IMAGE: ${{ inputs.valhalla || 'ghcr.io/valhalla/valhalla:3.9.2' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Write the helper scripts
+        run: |
+          cat > select_regions.py <<'PY'
+          """Picks the regions for one area (a continent) from Geofabrik's index and
+          writes regions-<area>.geojson: one feature per downloadable region, with
+          code, name, group, country, release, pbf and bbox.
+
+          A country whose OpenStreetMap file is bigger than SPLIT_BYTES is split
+          into its Geofabrik sub-regions (Germany into its states, and so on), so
+          each download stays a sensible size and fits GitHub's 2 GiB file limit.
+
+          usage: select_regions.py AREA index-v1.json states.geojson OUT.geojson
+          """
+          import concurrent.futures
+          import json
+          import sys
+          import urllib.request
+
+          SPLIT_BYTES = 600 * 1024 * 1024
+          AREAS = {
+              # area: (the countries, as Geofabrik ids or "children of" a continent, shown as)
+              "north-america": (["canada", "greenland", "mexico"], "North America"),
+              "central-america": ("central-america", "Central America"),
+              "south-america": ("south-america", "South America"),
+              "europe": ("europe", "Europe"),
+              "asia": ("asia", "Asia"),
+              "africa": ("africa", "Africa"),
+              "australia-oceania": ("australia-oceania", "Australia and Oceania"),
+              # Russia is its own top level at Geofabrik; its parts are the federal districts.
+              "russia": (["russia"], "Russia"),
+          }
+
+
+          def pbf_size(url):
+              request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "FindMap offline maps"})
+              for _ in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return int(response.headers.get("Content-Length") or 0)
+                  except Exception:
+                      pass
+              return 0
+
+
+          def bbox(geometry):
+              """[west, south, east, north]; west > east when it crosses 180°."""
+              polys = geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
+              xs = [x for poly in polys for ring in poly for x, _ in ring]
+              ys = [y for poly in polys for ring in poly for _, y in ring]
+              west, east = min(xs), max(xs)
+              if east - west > 300:
+                  # Crosses the 180° line (Fiji, Chukotka…): the box is the part
+                  # from the most western positive longitude round to the most
+                  # eastern negative one.
+                  positives = [x for x in xs if x >= 0]
+                  negatives = [x for x in xs if x < 0]
+                  west, east = min(positives), max(negatives)
+              r = lambda v: round(v, 3)
+              return [r(west), r(min(ys)), r(east), r(max(ys))]
+
+
+          def code_for(geofabrik_id):
+              return geofabrik_id.replace("/", "-")
+
+
+          def main(area, index_path, states_path, out_path):
+              if area == "us":
+                  with open(states_path) as f:
+                      states = json.load(f)
+                  features = []
+                  for feature in states["features"]:
+                      p = feature["properties"]
+                      slug = p["name"].lower().replace(" ", "-")
+                      features.append({
+                          "type": "Feature",
+                          "properties": {
+                              "code": p["code"], "name": p["name"], "group": "United States",
+                              "country": "United States", "release": "maps", "bbox": p["bbox"],
+                              "pbf": f"https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf",
+                          },
+                          "geometry": feature["geometry"],
+                      })
+                  write(out_path, features)
+                  return
+
+              starts, group = AREAS[area]
+              with open(index_path) as f:
+                  index = json.load(f)["features"]
+              by_id = {feature["properties"]["id"]: feature for feature in index}
+              children = {}
+              for feature in index:
+                  parent = feature["properties"].get("parent")
+                  if parent:
+                      children.setdefault(parent, []).append(feature["properties"]["id"])
+
+              # The countries: the ones listed, or every child of the continent.
+              first = list(starts) if isinstance(starts, list) else sorted(children.get(starts, []))
+              first = [i for i in first if i in by_id]
+
+              sizes = {}
+
+              def sizes_for(ids):
+                  todo = [i for i in ids if i not in sizes and by_id[i]["properties"].get("urls", {}).get("pbf")]
+                  with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                      for i, size in zip(todo, pool.map(lambda i: pbf_size(by_id[i]["properties"]["urls"]["pbf"]), todo)):
+                          sizes[i] = size
+
+              chosen = []
+
+              def visit(region_id, country):
+                  sizes_for([region_id])
+                  kids = sorted(children.get(region_id, []))
+                  if sizes.get(region_id, 0) > SPLIT_BYTES and kids:
+                      sizes_for(kids)
+                      for kid in kids:
+                          visit(kid, country)
+                  elif by_id[region_id]["properties"].get("urls", {}).get("pbf"):
+                      chosen.append((region_id, country))
+
+              for country_id in first:
+                  visit(country_id, by_id[country_id]["properties"]["name"])
+
+              features = []
+              for region_id, country in chosen:
+                  source = by_id[region_id]
+                  p = source["properties"]
+                  name = p["name"] if p["name"] == country else f"{p['name']}, {country}"
+                  features.append({
+                      "type": "Feature",
+                      "properties": {
+                          "code": code_for(region_id), "name": name, "group": group, "country": country,
+                          "release": f"maps-{area}", "bbox": bbox(source["geometry"]),
+                          "pbf": p["urls"]["pbf"], "osmBytes": sizes.get(region_id, 0),
+                      },
+                      "geometry": source["geometry"],
+                  })
+              write(out_path, features)
+              print(f"{area}: {len(features)} regions")
+              for f_ in features:
+                  print(f"  {f_['properties']['code']}: {f_['properties']['name']} ({f_['properties']['osmBytes'] // 1048576} MB)")
+
+
+          def write(path, features):
+              with open(path, "w") as f:
+                  json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
           cat > make_manifest.py <<'PY'
           """Builds states.json (the list the FindMap app reads) from the files on
-          the "maps" release, and writes a summary for the GitHub run page.
+          every maps release (maps = United States, maps-europe, …), and writes a
+          summary for the GitHub run page.
 
-          usage: make_manifest.py release.json states.geojson states.json SUMMARY
+          usage: make_manifest.py releases.json regions-dir states.json SUMMARY
           """
           import datetime
+          import glob
           import json
+          import os
           import sys
 
 
-          def main(release_path, regions_path, out_path, summary_path):
-              with open(release_path) as f:
-                  release = json.load(f)
-              with open(regions_path) as f:
-                  regions = {
-                      feature["properties"]["code"]: feature["properties"]
-                      for feature in json.load(f)["features"]
-                  }
+          def main(releases_path, regions_dir, out_path, summary_path):
+              with open(releases_path) as f:
+                  releases = json.load(f)
+              # gh api --paginate --slurp gives a list of pages.
+              if releases and isinstance(releases[0], list):
+                  releases = [r for page in releases for r in page]
 
-              # Directions files first, to attach to their state.
-              routing = {}
-              for asset in release.get("assets", []):
-                  name = asset["name"]
-                  if not name.endswith("-routing.deflate"):
-                      continue
-                  # The label is "20261201 v3.9.2 1534567890": the build,
-                  # the Valhalla version and the unpacked size.
-                  label = (asset.get("label") or "").split()
-                  if len(label) < 3 or not label[2].isdigit():
-                      continue
-                  routing[name[: -len("-routing.deflate")]] = {
-                      "bytes": asset["size"],
-                      "tarBytes": int(label[2]),
-                      "build": label[0],
-                      "engine": label[1].lstrip("v"),
-                  }
+              regions = {}
+              for path in sorted(glob.glob(os.path.join(regions_dir, "regions-*.geojson"))):
+                  with open(path) as f:
+                      for feature in json.load(f)["features"]:
+                          regions[feature["properties"]["code"]] = feature["properties"]
 
-              states, leftovers = [], []
-              for asset in release.get("assets", []):
-                  name = asset["name"]
-                  if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
-                      leftovers.append(name)
+              entries, leftovers = {}, []
+              for release in releases:
+                  tag = release.get("tag_name", "")
+                  if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  if not name.endswith(".pmtiles"):
-                      continue
-                  code = name[: -len(".pmtiles")]
-                  region = regions.get(code)
-                  if not region:
-                      continue
-                  # The label is "20261201 z14": the build and the zoom.
-                  label = (asset.get("label") or "").split()
-                  build = label[0] if label else asset["updated_at"][:10].replace("-", "")
-                  zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
-                  states.append({
-                      "code": code,
-                      "name": region["name"],
-                      "bytes": asset["size"],
-                      "build": build,
-                      "maxzoom": zoom,
-                      "bbox": region["bbox"],
-                  })
-                  if code in routing:
-                      states[-1]["routing"] = routing[code]
+                  routing = {}
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
+                          leftovers.append(name)
+                          continue
+                      if name.endswith("-routing.deflate"):
+                          # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 3 and label[2].isdigit():
+                              routing[name[: -len("-routing.deflate")]] = {
+                                  "bytes": asset["size"], "tarBytes": int(label[2]),
+                                  "build": label[0], "engine": label[1].lstrip("v"),
+                              }
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles"):
+                          continue
+                      code = name[: -len(".pmtiles")]
+                      region = regions.get(code)
+                      if not region or region.get("release", "maps") != tag:
+                          continue
+                      # Label "20261201 z14": the build and the zoom.
+                      label = (asset.get("label") or "").split()
+                      build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                      zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": asset["size"],
+                          "build": build, "maxzoom": zoom, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      entries[code] = entry
 
-              states.sort(key=lambda s: s["name"])
+              states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
               manifest = {
                   "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                  "source": "Protomaps basemap; map data © OpenStreetMap contributors (ODbL)",
+                  "source": "Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
                   "states": states,
               }
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              missing = sorted(set(regions) - {s["code"] for s in states})
               total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
-              lines = [
-                  "## Offline maps",
-                  "",
-                  f"{len(states)} states on the release, {total / 1e9:.1f} GB in all.",
-                  "",
-                  "| State | Map | Directions | Map of | Directions of |",
-                  "|---|---|---|---|---|",
-              ]
-              lines += [
-                  f"| {s['name']} | {s['bytes'] / 1e6:.0f} MB | "
-                  + (f"{s['routing']['bytes'] / 1e6:.0f} MB | {s['build']} | {s['routing']['build']} |"
-                     if "routing" in s else f"none | {s['build']} | |")
-                  for s in states
-              ]
+              lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
+              for group in sorted({s["group"] for s in states}):
+                  in_group = [s for s in states if s["group"] == group]
+                  with_directions = sum(1 for s in in_group if "routing" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions")
+              missing = sorted(code for code, region in regions.items() if code not in entries)
+              if missing:
+                  lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
               no_directions = sorted(s["code"] for s in states if "routing" not in s)
               if no_directions:
-                  lines += ["", "**No directions yet:** " + ", ".join(no_directions)]
-              if missing:
-                  lines += ["", "**Not on the release yet:** " + ", ".join(missing)]
+                  lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
               if leftovers:
-                  lines += ["", "**Unfinished uploads (rerun those states):** " + ", ".join(leftovers)]
+                  lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
               print(text)
               if summary_path:
@@ -255,39 +985,21 @@ jobs:
           if __name__ == "__main__":
               main(*sys.argv[1:5])
           PY
-          python3 -I make_manifest.py release.json states.geojson states.json ""
-          gh release upload "$TAG" states.json -R "$REPO" --clobber
-
-  directions:
-    needs: setup
-    if: (inputs.parts || 'both') != 'maps'
-    runs-on: ubuntu-latest
-    timeout-minutes: 330
-    strategy:
-      fail-fast: false
-      max-parallel: 6
-      matrix:
-        state: ${{ fromJson(needs.setup.outputs.states) }}
-    env:
-      STATE: ${{ matrix.state }}
-      IMAGE: ${{ inputs.valhalla || 'ghcr.io/valhalla/valhalla:3.9.2' }}
-    steps:
-      - uses: actions/checkout@v5
 
       - name: Download ${{ matrix.state }} from Geofabrik
         run: |
-          name=$(jq -r --arg c "$STATE" '.features[] | select(.properties.code == $c) | .properties.name' states.geojson)
-          if [ -z "$name" ]; then
-            echo "::error::Unknown state code $STATE"
+          gh release download "$LIST_TAG" -R "$REPO" -p "regions-$AREA.geojson" --clobber
+          pbf=$(jq -r --arg c "$STATE" '.features[] | select(.properties.code == $c) | .properties.pbf' "regions-$AREA.geojson")
+          if [ -z "$pbf" ] || [ "$pbf" = null ]; then
+            echo "::error::Unknown region code $STATE in $AREA"
             exit 1
           fi
-          slug=$(echo "$name" | tr 'A-Z' 'a-z' | tr ' ' '-')
           mkdir -p data
           # Geofabrik refuses some connections when many runners download
           # at once: wait and retry, then try OpenStreetMap France's copy.
+          backup=$(echo "$pbf" | sed 's#https://download.geofabrik.de/#https://download.openstreetmap.fr/extracts/#')
           got=""
-          for url in "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf" \
-                     "https://download.openstreetmap.fr/extracts/north-america/us/$slug-latest.osm.pbf"; do
+          for url in "$pbf" "$backup"; do
             for try in 1 2 3 4 5; do
               if curl -fSL --connect-timeout 30 --retry 3 --retry-all-errors --retry-delay 20 \
                    -o data/state.osm.pbf "$url"; then
@@ -319,8 +1031,8 @@ jobs:
                 --mjolnir-concurrency 4 \
                 "$@" > /data/valhalla.json
             }
-            # Time zones and state borders make the turn rules and
-            # times better; the build still works without them.
+            # Time zones and borders make the turn rules and times
+            # better; the build still works without them.
             extra=""
             if valhalla_build_timezones > /data/tz.sqlite 2>/dev/null && [ -s /data/tz.sqlite ]; then
               extra="--mjolnir-timezone /data/tz.sqlite"
@@ -376,120 +1088,17 @@ jobs:
           echo "$STATE directions uploaded ($BUILD, Valhalla $version)"
 
       - name: Update the list for the app
-        # Right away, so FindMap sees this state without waiting for the
+        # Right away, so FindMap sees this region without waiting for the
         # slowest one (the publish job at the end writes it again).
         continue-on-error: true
         run: |
-          gh api "repos/$REPO/releases/tags/$TAG" > release.json
-          cat > make_manifest.py <<'PY'
-          """Builds states.json (the list the FindMap app reads) from the files on
-          the "maps" release, and writes a summary for the GitHub run page.
-
-          usage: make_manifest.py release.json states.geojson states.json SUMMARY
-          """
-          import datetime
-          import json
-          import sys
-
-
-          def main(release_path, regions_path, out_path, summary_path):
-              with open(release_path) as f:
-                  release = json.load(f)
-              with open(regions_path) as f:
-                  regions = {
-                      feature["properties"]["code"]: feature["properties"]
-                      for feature in json.load(f)["features"]
-                  }
-
-              # Directions files first, to attach to their state.
-              routing = {}
-              for asset in release.get("assets", []):
-                  name = asset["name"]
-                  if not name.endswith("-routing.deflate"):
-                      continue
-                  # The label is "20261201 v3.9.2 1534567890": the build,
-                  # the Valhalla version and the unpacked size.
-                  label = (asset.get("label") or "").split()
-                  if len(label) < 3 or not label[2].isdigit():
-                      continue
-                  routing[name[: -len("-routing.deflate")]] = {
-                      "bytes": asset["size"],
-                      "tarBytes": int(label[2]),
-                      "build": label[0],
-                      "engine": label[1].lstrip("v"),
-                  }
-
-              states, leftovers = [], []
-              for asset in release.get("assets", []):
-                  name = asset["name"]
-                  if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
-                      leftovers.append(name)
-                      continue
-                  if not name.endswith(".pmtiles"):
-                      continue
-                  code = name[: -len(".pmtiles")]
-                  region = regions.get(code)
-                  if not region:
-                      continue
-                  # The label is "20261201 z14": the build and the zoom.
-                  label = (asset.get("label") or "").split()
-                  build = label[0] if label else asset["updated_at"][:10].replace("-", "")
-                  zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
-                  states.append({
-                      "code": code,
-                      "name": region["name"],
-                      "bytes": asset["size"],
-                      "build": build,
-                      "maxzoom": zoom,
-                      "bbox": region["bbox"],
-                  })
-                  if code in routing:
-                      states[-1]["routing"] = routing[code]
-
-              states.sort(key=lambda s: s["name"])
-              manifest = {
-                  "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                  "source": "Protomaps basemap; map data © OpenStreetMap contributors (ODbL)",
-                  "states": states,
-              }
-              with open(out_path, "w") as f:
-                  json.dump(manifest, f, separators=(",", ":"))
-
-              missing = sorted(set(regions) - {s["code"] for s in states})
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
-              lines = [
-                  "## Offline maps",
-                  "",
-                  f"{len(states)} states on the release, {total / 1e9:.1f} GB in all.",
-                  "",
-                  "| State | Map | Directions | Map of | Directions of |",
-                  "|---|---|---|---|---|",
-              ]
-              lines += [
-                  f"| {s['name']} | {s['bytes'] / 1e6:.0f} MB | "
-                  + (f"{s['routing']['bytes'] / 1e6:.0f} MB | {s['build']} | {s['routing']['build']} |"
-                     if "routing" in s else f"none | {s['build']} | |")
-                  for s in states
-              ]
-              no_directions = sorted(s["code"] for s in states if "routing" not in s)
-              if no_directions:
-                  lines += ["", "**No directions yet:** " + ", ".join(no_directions)]
-              if missing:
-                  lines += ["", "**Not on the release yet:** " + ", ".join(missing)]
-              if leftovers:
-                  lines += ["", "**Unfinished uploads (rerun those states):** " + ", ".join(leftovers)]
-              text = "\n".join(lines) + "\n"
-              print(text)
-              if summary_path:
-                  with open(summary_path, "a") as f:
-                      f.write(text)
-
-
-          if __name__ == "__main__":
-              main(*sys.argv[1:5])
-          PY
-          python3 -I make_manifest.py release.json states.geojson states.json ""
-          gh release upload "$TAG" states.json -R "$REPO" --clobber
+          mkdir -p regions
+          gh release download "$LIST_TAG" -R "$REPO" -p 'regions-*.geojson' -D regions --clobber || true
+          # The US list always comes from states.geojson in the repo.
+          python3 -I select_regions.py us - states.geojson regions/regions-us.geojson
+          gh api "repos/$REPO/releases?per_page=100" --paginate --slurp > releases.json
+          python3 -I make_manifest.py releases.json regions states.json ""
+          gh release upload "$LIST_TAG" states.json -R "$REPO" --clobber
 
   publish:
     needs: [setup, cut, directions]
@@ -498,106 +1107,247 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Write states.json
+      - name: Write the helper scripts
         run: |
-          gh api "repos/$REPO/releases/tags/$TAG" > release.json
+          cat > select_regions.py <<'PY'
+          """Picks the regions for one area (a continent) from Geofabrik's index and
+          writes regions-<area>.geojson: one feature per downloadable region, with
+          code, name, group, country, release, pbf and bbox.
+
+          A country whose OpenStreetMap file is bigger than SPLIT_BYTES is split
+          into its Geofabrik sub-regions (Germany into its states, and so on), so
+          each download stays a sensible size and fits GitHub's 2 GiB file limit.
+
+          usage: select_regions.py AREA index-v1.json states.geojson OUT.geojson
+          """
+          import concurrent.futures
+          import json
+          import sys
+          import urllib.request
+
+          SPLIT_BYTES = 600 * 1024 * 1024
+          AREAS = {
+              # area: (the countries, as Geofabrik ids or "children of" a continent, shown as)
+              "north-america": (["canada", "greenland", "mexico"], "North America"),
+              "central-america": ("central-america", "Central America"),
+              "south-america": ("south-america", "South America"),
+              "europe": ("europe", "Europe"),
+              "asia": ("asia", "Asia"),
+              "africa": ("africa", "Africa"),
+              "australia-oceania": ("australia-oceania", "Australia and Oceania"),
+              # Russia is its own top level at Geofabrik; its parts are the federal districts.
+              "russia": (["russia"], "Russia"),
+          }
+
+
+          def pbf_size(url):
+              request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "FindMap offline maps"})
+              for _ in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return int(response.headers.get("Content-Length") or 0)
+                  except Exception:
+                      pass
+              return 0
+
+
+          def bbox(geometry):
+              """[west, south, east, north]; west > east when it crosses 180°."""
+              polys = geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
+              xs = [x for poly in polys for ring in poly for x, _ in ring]
+              ys = [y for poly in polys for ring in poly for _, y in ring]
+              west, east = min(xs), max(xs)
+              if east - west > 300:
+                  # Crosses the 180° line (Fiji, Chukotka…): the box is the part
+                  # from the most western positive longitude round to the most
+                  # eastern negative one.
+                  positives = [x for x in xs if x >= 0]
+                  negatives = [x for x in xs if x < 0]
+                  west, east = min(positives), max(negatives)
+              r = lambda v: round(v, 3)
+              return [r(west), r(min(ys)), r(east), r(max(ys))]
+
+
+          def code_for(geofabrik_id):
+              return geofabrik_id.replace("/", "-")
+
+
+          def main(area, index_path, states_path, out_path):
+              if area == "us":
+                  with open(states_path) as f:
+                      states = json.load(f)
+                  features = []
+                  for feature in states["features"]:
+                      p = feature["properties"]
+                      slug = p["name"].lower().replace(" ", "-")
+                      features.append({
+                          "type": "Feature",
+                          "properties": {
+                              "code": p["code"], "name": p["name"], "group": "United States",
+                              "country": "United States", "release": "maps", "bbox": p["bbox"],
+                              "pbf": f"https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf",
+                          },
+                          "geometry": feature["geometry"],
+                      })
+                  write(out_path, features)
+                  return
+
+              starts, group = AREAS[area]
+              with open(index_path) as f:
+                  index = json.load(f)["features"]
+              by_id = {feature["properties"]["id"]: feature for feature in index}
+              children = {}
+              for feature in index:
+                  parent = feature["properties"].get("parent")
+                  if parent:
+                      children.setdefault(parent, []).append(feature["properties"]["id"])
+
+              # The countries: the ones listed, or every child of the continent.
+              first = list(starts) if isinstance(starts, list) else sorted(children.get(starts, []))
+              first = [i for i in first if i in by_id]
+
+              sizes = {}
+
+              def sizes_for(ids):
+                  todo = [i for i in ids if i not in sizes and by_id[i]["properties"].get("urls", {}).get("pbf")]
+                  with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                      for i, size in zip(todo, pool.map(lambda i: pbf_size(by_id[i]["properties"]["urls"]["pbf"]), todo)):
+                          sizes[i] = size
+
+              chosen = []
+
+              def visit(region_id, country):
+                  sizes_for([region_id])
+                  kids = sorted(children.get(region_id, []))
+                  if sizes.get(region_id, 0) > SPLIT_BYTES and kids:
+                      sizes_for(kids)
+                      for kid in kids:
+                          visit(kid, country)
+                  elif by_id[region_id]["properties"].get("urls", {}).get("pbf"):
+                      chosen.append((region_id, country))
+
+              for country_id in first:
+                  visit(country_id, by_id[country_id]["properties"]["name"])
+
+              features = []
+              for region_id, country in chosen:
+                  source = by_id[region_id]
+                  p = source["properties"]
+                  name = p["name"] if p["name"] == country else f"{p['name']}, {country}"
+                  features.append({
+                      "type": "Feature",
+                      "properties": {
+                          "code": code_for(region_id), "name": name, "group": group, "country": country,
+                          "release": f"maps-{area}", "bbox": bbox(source["geometry"]),
+                          "pbf": p["urls"]["pbf"], "osmBytes": sizes.get(region_id, 0),
+                      },
+                      "geometry": source["geometry"],
+                  })
+              write(out_path, features)
+              print(f"{area}: {len(features)} regions")
+              for f_ in features:
+                  print(f"  {f_['properties']['code']}: {f_['properties']['name']} ({f_['properties']['osmBytes'] // 1048576} MB)")
+
+
+          def write(path, features):
+              with open(path, "w") as f:
+                  json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
           cat > make_manifest.py <<'PY'
           """Builds states.json (the list the FindMap app reads) from the files on
-          the "maps" release, and writes a summary for the GitHub run page.
+          every maps release (maps = United States, maps-europe, …), and writes a
+          summary for the GitHub run page.
 
-          usage: make_manifest.py release.json states.geojson states.json SUMMARY
+          usage: make_manifest.py releases.json regions-dir states.json SUMMARY
           """
           import datetime
+          import glob
           import json
+          import os
           import sys
 
 
-          def main(release_path, regions_path, out_path, summary_path):
-              with open(release_path) as f:
-                  release = json.load(f)
-              with open(regions_path) as f:
-                  regions = {
-                      feature["properties"]["code"]: feature["properties"]
-                      for feature in json.load(f)["features"]
-                  }
+          def main(releases_path, regions_dir, out_path, summary_path):
+              with open(releases_path) as f:
+                  releases = json.load(f)
+              # gh api --paginate --slurp gives a list of pages.
+              if releases and isinstance(releases[0], list):
+                  releases = [r for page in releases for r in page]
 
-              # Directions files first, to attach to their state.
-              routing = {}
-              for asset in release.get("assets", []):
-                  name = asset["name"]
-                  if not name.endswith("-routing.deflate"):
-                      continue
-                  # The label is "20261201 v3.9.2 1534567890": the build,
-                  # the Valhalla version and the unpacked size.
-                  label = (asset.get("label") or "").split()
-                  if len(label) < 3 or not label[2].isdigit():
-                      continue
-                  routing[name[: -len("-routing.deflate")]] = {
-                      "bytes": asset["size"],
-                      "tarBytes": int(label[2]),
-                      "build": label[0],
-                      "engine": label[1].lstrip("v"),
-                  }
+              regions = {}
+              for path in sorted(glob.glob(os.path.join(regions_dir, "regions-*.geojson"))):
+                  with open(path) as f:
+                      for feature in json.load(f)["features"]:
+                          regions[feature["properties"]["code"]] = feature["properties"]
 
-              states, leftovers = [], []
-              for asset in release.get("assets", []):
-                  name = asset["name"]
-                  if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
-                      leftovers.append(name)
+              entries, leftovers = {}, []
+              for release in releases:
+                  tag = release.get("tag_name", "")
+                  if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  if not name.endswith(".pmtiles"):
-                      continue
-                  code = name[: -len(".pmtiles")]
-                  region = regions.get(code)
-                  if not region:
-                      continue
-                  # The label is "20261201 z14": the build and the zoom.
-                  label = (asset.get("label") or "").split()
-                  build = label[0] if label else asset["updated_at"][:10].replace("-", "")
-                  zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
-                  states.append({
-                      "code": code,
-                      "name": region["name"],
-                      "bytes": asset["size"],
-                      "build": build,
-                      "maxzoom": zoom,
-                      "bbox": region["bbox"],
-                  })
-                  if code in routing:
-                      states[-1]["routing"] = routing[code]
+                  routing = {}
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
+                          leftovers.append(name)
+                          continue
+                      if name.endswith("-routing.deflate"):
+                          # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 3 and label[2].isdigit():
+                              routing[name[: -len("-routing.deflate")]] = {
+                                  "bytes": asset["size"], "tarBytes": int(label[2]),
+                                  "build": label[0], "engine": label[1].lstrip("v"),
+                              }
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles"):
+                          continue
+                      code = name[: -len(".pmtiles")]
+                      region = regions.get(code)
+                      if not region or region.get("release", "maps") != tag:
+                          continue
+                      # Label "20261201 z14": the build and the zoom.
+                      label = (asset.get("label") or "").split()
+                      build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                      zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": asset["size"],
+                          "build": build, "maxzoom": zoom, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      entries[code] = entry
 
-              states.sort(key=lambda s: s["name"])
+              states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
               manifest = {
                   "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                  "source": "Protomaps basemap; map data © OpenStreetMap contributors (ODbL)",
+                  "source": "Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
                   "states": states,
               }
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              missing = sorted(set(regions) - {s["code"] for s in states})
               total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
-              lines = [
-                  "## Offline maps",
-                  "",
-                  f"{len(states)} states on the release, {total / 1e9:.1f} GB in all.",
-                  "",
-                  "| State | Map | Directions | Map of | Directions of |",
-                  "|---|---|---|---|---|",
-              ]
-              lines += [
-                  f"| {s['name']} | {s['bytes'] / 1e6:.0f} MB | "
-                  + (f"{s['routing']['bytes'] / 1e6:.0f} MB | {s['build']} | {s['routing']['build']} |"
-                     if "routing" in s else f"none | {s['build']} | |")
-                  for s in states
-              ]
+              lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
+              for group in sorted({s["group"] for s in states}):
+                  in_group = [s for s in states if s["group"] == group]
+                  with_directions = sum(1 for s in in_group if "routing" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions")
+              missing = sorted(code for code, region in regions.items() if code not in entries)
+              if missing:
+                  lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
               no_directions = sorted(s["code"] for s in states if "routing" not in s)
               if no_directions:
-                  lines += ["", "**No directions yet:** " + ", ".join(no_directions)]
-              if missing:
-                  lines += ["", "**Not on the release yet:** " + ", ".join(missing)]
+                  lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
               if leftovers:
-                  lines += ["", "**Unfinished uploads (rerun those states):** " + ", ".join(leftovers)]
+                  lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
               print(text)
               if summary_path:
@@ -608,5 +1358,13 @@ jobs:
           if __name__ == "__main__":
               main(*sys.argv[1:5])
           PY
-          python3 -I make_manifest.py release.json states.geojson states.json "$GITHUB_STEP_SUMMARY"
-          gh release upload "$TAG" states.json -R "$REPO" --clobber
+
+      - name: Write the list for the app
+        run: |
+          mkdir -p regions
+          gh release download "$LIST_TAG" -R "$REPO" -p 'regions-*.geojson' -D regions --clobber || true
+          # The US list always comes from states.geojson in the repo.
+          python3 -I select_regions.py us - states.geojson regions/regions-us.geojson
+          gh api "repos/$REPO/releases?per_page=100" --paginate --slurp > releases.json
+          python3 -I make_manifest.py releases.json regions states.json "$GITHUB_STEP_SUMMARY"
+          gh release upload "$LIST_TAG" states.json -R "$REPO" --clobber
