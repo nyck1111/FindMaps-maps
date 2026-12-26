@@ -1,0 +1,8 @@
+{
+  "_about": "Feed IDs (mdb-\u2026) from the Mobility Database. \"skip\": leave these out (e.g. a regional feed that repeats agencies already loaded on their own). \"urls\": a download address to try first for a feed that fails (find it on the agency's website or transit.land). \"keys\": for a feed that needs an API key, the name of the GitHub secret that holds the key (also add that secret to the workflow's env).",
+  "skip": [
+    "mdb-2876"
+  ],
+  "urls": {},
+  "keys": {}
+}
