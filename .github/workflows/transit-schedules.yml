@@ -1,0 +1,60 @@
+# Transit schedules for FindMap, worldwide: every agency's open GTFS
+# schedule in the Mobility Database becomes a small "pack" the phone
+# routes on. Packs go on GitHub releases here (transit-us, transit-fr…);
+# the index the app searches (public.transit_feeds) stays on Supabase.
+#
+# Needs two repository secrets (Settings → Secrets and variables →
+# Actions): SUPABASE_URL and SUPABASE_SECRET_KEY.
+name: Transit schedules
+
+on:
+  schedule:
+    - cron: "17 10 * * 1"   # Mondays
+  workflow_dispatch:
+    inputs:
+      countries:
+        description: "ALL, or country codes like US,CA,FR,DE"
+        default: "ALL"
+      states:
+        description: "US only: ALL, or state names like California,Arizona"
+        default: "ALL"
+      force:
+        description: "Rebuild every pack, even unchanged ones"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: transit-schedules
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # The world in 8 parts side by side, so it fits GitHub's 6-hour limit.
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build and upload part ${{ matrix.part }} of 8
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TRANSIT_COUNTRIES: ${{ inputs.countries || 'ALL' }}
+          TRANSIT_STATES: ${{ inputs.states || 'ALL' }}
+          TRANSIT_SHARD: ${{ matrix.part }}/8
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SECRET_KEY" ]; then
+            echo "::error::Add the SUPABASE_URL and SUPABASE_SECRET_KEY secrets to this repository"
+            exit 1
+          fi
+          python3 -I transit/build_transit_packs.py --storage github $FORCE
