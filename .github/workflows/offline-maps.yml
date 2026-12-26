@@ -18,7 +18,7 @@ on:
         options: [us, north-america, central-america, south-america, europe, asia, africa, australia-oceania, russia]
         default: us
       states:
-        description: "ALL, or region codes like CA,AZ (US) or bayern,malta"
+        description: "ALL, MISSING (only regions without a map or directions yet), or codes like CA,AZ or bayern,malta"
         default: "ALL"
       maxzoom:
         description: "Most detailed zoom (14 = street level; each level up about doubles the size)"
@@ -371,12 +371,23 @@ jobs:
         run: |
           if [ "$(echo "$WANT" | tr 'a-z' 'A-Z')" = "ALL" ]; then
             states=$(jq -c '[.features[].properties.code]' "regions-$AREA.geojson")
+          elif [ "$(echo "$WANT" | tr 'a-z' 'A-Z')" = "MISSING" ]; then
+            # Regions of this area that don't have both a map and directions
+            # in the app's list yet (after a run where some failed).
+            gh release download "$LIST_TAG" -R "$REPO" -p states.json -O current.json --clobber || echo '{"states":[]}' > current.json
+            states=$(jq -c --slurpfile have current.json \
+              '[.features[].properties.code] - [$have[0].states[] | select(.routing != null) | .code]' \
+              "regions-$AREA.geojson")
           elif [ "$AREA" = us ]; then
             states=$(echo "$WANT" | tr 'a-z' 'A-Z' | tr -d ' ' | jq -Rc 'split(",") | map(select(length > 0))')
           else
             states=$(echo "$WANT" | tr -d ' ' | jq -Rc 'split(",") | map(select(length > 0))')
           fi
           count=$(echo "$states" | jq length)
+          if [ "$count" -eq 0 ]; then
+            echo "::error::Nothing to do: every region in $AREA already has a map and directions"
+            exit 1
+          fi
           if [ "$count" -gt 256 ]; then
             echo "::error::$count regions is more than GitHub's 256 jobs in one run: pick fewer regions"
             exit 1
@@ -723,7 +734,9 @@ jobs:
     timeout-minutes: 330
     strategy:
       fail-fast: false
-      max-parallel: 8
+      # Geofabrik refuses connections when many machines download at once,
+      # and several areas can be running at the same time.
+      max-parallel: 3
       matrix:
         state: ${{ fromJson(needs.setup.outputs.states) }}
     env:
@@ -995,19 +1008,28 @@ jobs:
             exit 1
           fi
           mkdir -p data
-          # Geofabrik refuses some connections when many runners download
-          # at once: wait and retry, then try OpenStreetMap France's copy.
+          # Spread the downloads out a little (several start at once).
+          sleep $((RANDOM % 90))
+          # Geofabrik refuses connections for a while when it's busy with
+          # many downloads from GitHub: wait longer each time (about 25 min
+          # in all). Then OpenStreetMap France's copy, which names some
+          # files with _ instead of -.
           backup=$(echo "$pbf" | sed 's#https://download.geofabrik.de/#https://download.openstreetmap.fr/extracts/#')
+          backup2=$(echo "$backup" | sed 's#\(.*/\)\([^/]*\)-latest#\1\2#; s#-#_#g; s#download_openstreetmap#download.openstreetmap#; s#north_america#north-america#; s#central_america#central-america#; s#south_america#south-america#; s#australia_oceania#australia-oceania#; s#\.osm\.pbf$#-latest.osm.pbf#')
           got=""
-          for url in "$pbf" "$backup"; do
-            for try in 1 2 3 4 5; do
-              if curl -fSL --connect-timeout 30 --retry 3 --retry-all-errors --retry-delay 20 \
+          for url in "$pbf" "$backup" "$backup2"; do
+            waits="60 120 240 480 600"
+            [ "$url" != "$pbf" ] && waits="30"
+            try=0
+            for wait in $waits; do
+              try=$((try + 1))
+              if curl -fSL --connect-timeout 30 --retry 2 --retry-all-errors --retry-delay 15 \
                    -o data/state.osm.pbf "$url"; then
                 got="$url"
                 break 2
               fi
-              echo "Download failed (try $try): waiting $((try * 30)) s"
-              sleep $((try * 30))
+              echo "Download failed (try $try): waiting $wait s"
+              sleep "$wait"
             done
           done
           if [ -z "$got" ]; then
