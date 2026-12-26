@@ -43,7 +43,7 @@ jobs:
       build: ${{ steps.find.outputs.build }}
       states: ${{ steps.list.outputs.states }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Find the newest Protomaps build
         id: find
@@ -93,7 +93,7 @@ jobs:
       BUILD: ${{ needs.setup.outputs.build }}
       MAXZOOM: ${{ inputs.maxzoom || '14' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install the pmtiles tool
         run: |
@@ -142,6 +142,122 @@ jobs:
             -f name="$STATE.pmtiles" -f label="$BUILD z$ZOOM" >/dev/null
           echo "$STATE uploaded ($BUILD, zoom $ZOOM)"
 
+      - name: Update the list for the app
+        # Right away, so FindMap sees this state without waiting for the
+        # slowest one (the publish job at the end writes it again).
+        continue-on-error: true
+        run: |
+          gh api "repos/$REPO/releases/tags/$TAG" > release.json
+          cat > make_manifest.py <<'PY'
+          """Builds states.json (the list the FindMap app reads) from the files on
+          the "maps" release, and writes a summary for the GitHub run page.
+
+          usage: make_manifest.py release.json states.geojson states.json SUMMARY
+          """
+          import datetime
+          import json
+          import sys
+
+
+          def main(release_path, regions_path, out_path, summary_path):
+              with open(release_path) as f:
+                  release = json.load(f)
+              with open(regions_path) as f:
+                  regions = {
+                      feature["properties"]["code"]: feature["properties"]
+                      for feature in json.load(f)["features"]
+                  }
+
+              # Directions files first, to attach to their state.
+              routing = {}
+              for asset in release.get("assets", []):
+                  name = asset["name"]
+                  if not name.endswith("-routing.deflate"):
+                      continue
+                  # The label is "20261201 v3.9.2 1534567890": the build,
+                  # the Valhalla version and the unpacked size.
+                  label = (asset.get("label") or "").split()
+                  if len(label) < 3 or not label[2].isdigit():
+                      continue
+                  routing[name[: -len("-routing.deflate")]] = {
+                      "bytes": asset["size"],
+                      "tarBytes": int(label[2]),
+                      "build": label[0],
+                      "engine": label[1].lstrip("v"),
+                  }
+
+              states, leftovers = [], []
+              for asset in release.get("assets", []):
+                  name = asset["name"]
+                  if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
+                      leftovers.append(name)
+                      continue
+                  if not name.endswith(".pmtiles"):
+                      continue
+                  code = name[: -len(".pmtiles")]
+                  region = regions.get(code)
+                  if not region:
+                      continue
+                  # The label is "20261201 z14": the build and the zoom.
+                  label = (asset.get("label") or "").split()
+                  build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                  zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
+                  states.append({
+                      "code": code,
+                      "name": region["name"],
+                      "bytes": asset["size"],
+                      "build": build,
+                      "maxzoom": zoom,
+                      "bbox": region["bbox"],
+                  })
+                  if code in routing:
+                      states[-1]["routing"] = routing[code]
+
+              states.sort(key=lambda s: s["name"])
+              manifest = {
+                  "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                  "source": "Protomaps basemap; map data © OpenStreetMap contributors (ODbL)",
+                  "states": states,
+              }
+              with open(out_path, "w") as f:
+                  json.dump(manifest, f, separators=(",", ":"))
+
+              missing = sorted(set(regions) - {s["code"] for s in states})
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
+              lines = [
+                  "## Offline maps",
+                  "",
+                  f"{len(states)} states on the release, {total / 1e9:.1f} GB in all.",
+                  "",
+                  "| State | Map | Directions | Map of | Directions of |",
+                  "|---|---|---|---|---|",
+              ]
+              lines += [
+                  f"| {s['name']} | {s['bytes'] / 1e6:.0f} MB | "
+                  + (f"{s['routing']['bytes'] / 1e6:.0f} MB | {s['build']} | {s['routing']['build']} |"
+                     if "routing" in s else f"none | {s['build']} | |")
+                  for s in states
+              ]
+              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              if no_directions:
+                  lines += ["", "**No directions yet:** " + ", ".join(no_directions)]
+              if missing:
+                  lines += ["", "**Not on the release yet:** " + ", ".join(missing)]
+              if leftovers:
+                  lines += ["", "**Unfinished uploads (rerun those states):** " + ", ".join(leftovers)]
+              text = "\n".join(lines) + "\n"
+              print(text)
+              if summary_path:
+                  with open(summary_path, "a") as f:
+                      f.write(text)
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
+          python3 -I make_manifest.py release.json states.geojson states.json ""
+          gh release upload "$TAG" states.json -R "$REPO" --clobber
+
   directions:
     needs: setup
     if: (inputs.parts || 'both') != 'maps'
@@ -156,7 +272,7 @@ jobs:
       STATE: ${{ matrix.state }}
       IMAGE: ${{ inputs.valhalla || 'ghcr.io/valhalla/valhalla:3.9.2' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Download ${{ matrix.state }} from Geofabrik
         run: |
@@ -167,7 +283,26 @@ jobs:
           fi
           slug=$(echo "$name" | tr 'A-Z' 'a-z' | tr ' ' '-')
           mkdir -p data
-          curl -sfL --retry 3 -o data/state.osm.pbf "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf"
+          # Geofabrik refuses some connections when many runners download
+          # at once: wait and retry, then try OpenStreetMap France's copy.
+          got=""
+          for url in "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf" \
+                     "https://download.openstreetmap.fr/extracts/north-america/us/$slug-latest.osm.pbf"; do
+            for try in 1 2 3 4 5; do
+              if curl -fSL --connect-timeout 30 --retry 3 --retry-all-errors --retry-delay 20 \
+                   -o data/state.osm.pbf "$url"; then
+                got="$url"
+                break 2
+              fi
+              echo "Download failed (try $try): waiting $((try * 30)) s"
+              sleep $((try * 30))
+            done
+          done
+          if [ -z "$got" ]; then
+            echo "::error::Couldn't download $STATE from Geofabrik or OpenStreetMap France"
+            exit 1
+          fi
+          echo "Downloaded from $got"
           echo "$STATE: $(( $(stat -c %s data/state.osm.pbf) / 1048576 )) MB of OpenStreetMap data"
           echo "BUILD=$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
 
@@ -240,12 +375,128 @@ jobs:
             -f name="$STATE-routing.deflate" -f label="$BUILD v$version $TAR_BYTES" >/dev/null
           echo "$STATE directions uploaded ($BUILD, Valhalla $version)"
 
+      - name: Update the list for the app
+        # Right away, so FindMap sees this state without waiting for the
+        # slowest one (the publish job at the end writes it again).
+        continue-on-error: true
+        run: |
+          gh api "repos/$REPO/releases/tags/$TAG" > release.json
+          cat > make_manifest.py <<'PY'
+          """Builds states.json (the list the FindMap app reads) from the files on
+          the "maps" release, and writes a summary for the GitHub run page.
+
+          usage: make_manifest.py release.json states.geojson states.json SUMMARY
+          """
+          import datetime
+          import json
+          import sys
+
+
+          def main(release_path, regions_path, out_path, summary_path):
+              with open(release_path) as f:
+                  release = json.load(f)
+              with open(regions_path) as f:
+                  regions = {
+                      feature["properties"]["code"]: feature["properties"]
+                      for feature in json.load(f)["features"]
+                  }
+
+              # Directions files first, to attach to their state.
+              routing = {}
+              for asset in release.get("assets", []):
+                  name = asset["name"]
+                  if not name.endswith("-routing.deflate"):
+                      continue
+                  # The label is "20261201 v3.9.2 1534567890": the build,
+                  # the Valhalla version and the unpacked size.
+                  label = (asset.get("label") or "").split()
+                  if len(label) < 3 or not label[2].isdigit():
+                      continue
+                  routing[name[: -len("-routing.deflate")]] = {
+                      "bytes": asset["size"],
+                      "tarBytes": int(label[2]),
+                      "build": label[0],
+                      "engine": label[1].lstrip("v"),
+                  }
+
+              states, leftovers = [], []
+              for asset in release.get("assets", []):
+                  name = asset["name"]
+                  if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
+                      leftovers.append(name)
+                      continue
+                  if not name.endswith(".pmtiles"):
+                      continue
+                  code = name[: -len(".pmtiles")]
+                  region = regions.get(code)
+                  if not region:
+                      continue
+                  # The label is "20261201 z14": the build and the zoom.
+                  label = (asset.get("label") or "").split()
+                  build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                  zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
+                  states.append({
+                      "code": code,
+                      "name": region["name"],
+                      "bytes": asset["size"],
+                      "build": build,
+                      "maxzoom": zoom,
+                      "bbox": region["bbox"],
+                  })
+                  if code in routing:
+                      states[-1]["routing"] = routing[code]
+
+              states.sort(key=lambda s: s["name"])
+              manifest = {
+                  "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                  "source": "Protomaps basemap; map data © OpenStreetMap contributors (ODbL)",
+                  "states": states,
+              }
+              with open(out_path, "w") as f:
+                  json.dump(manifest, f, separators=(",", ":"))
+
+              missing = sorted(set(regions) - {s["code"] for s in states})
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
+              lines = [
+                  "## Offline maps",
+                  "",
+                  f"{len(states)} states on the release, {total / 1e9:.1f} GB in all.",
+                  "",
+                  "| State | Map | Directions | Map of | Directions of |",
+                  "|---|---|---|---|---|",
+              ]
+              lines += [
+                  f"| {s['name']} | {s['bytes'] / 1e6:.0f} MB | "
+                  + (f"{s['routing']['bytes'] / 1e6:.0f} MB | {s['build']} | {s['routing']['build']} |"
+                     if "routing" in s else f"none | {s['build']} | |")
+                  for s in states
+              ]
+              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              if no_directions:
+                  lines += ["", "**No directions yet:** " + ", ".join(no_directions)]
+              if missing:
+                  lines += ["", "**Not on the release yet:** " + ", ".join(missing)]
+              if leftovers:
+                  lines += ["", "**Unfinished uploads (rerun those states):** " + ", ".join(leftovers)]
+              text = "\n".join(lines) + "\n"
+              print(text)
+              if summary_path:
+                  with open(summary_path, "a") as f:
+                      f.write(text)
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
+          python3 -I make_manifest.py release.json states.geojson states.json ""
+          gh release upload "$TAG" states.json -R "$REPO" --clobber
+
   publish:
     needs: [setup, cut, directions]
     if: always() && needs.setup.result == 'success'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Write states.json
         run: |
