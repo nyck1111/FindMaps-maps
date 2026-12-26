@@ -64,6 +64,15 @@ WINDOW_DAYS = 60
 # The phone routes on up to 200 MB of packs at once: a bigger single pack
 # is a nationwide feed that has to be split by region first.
 MAX_PACK_BYTES = 45 * 1024 * 1024
+# Feeds bigger than this are whole countries (the UK's BODS feed is
+# gigabytes): reading one ran the GitHub runner out of memory and the job
+# was killed. They're skipped before being read, to be split by region.
+MAX_FEED_ZIP_BYTES = 200 * 1024 * 1024
+MAX_FEED_UNZIPPED_BYTES = 1200 * 1024 * 1024
+
+
+class FeedTooBig(Exception):
+    """A nationwide feed too big to read here (skipped, the rest go on)."""
 USER_AGENT = "FindMap-transit-pipeline/1.0"
 
 csv.field_size_limit(1 << 30)
@@ -562,12 +571,28 @@ def encode_pack(pack: dict) -> bytes:
 
 # ---------------------------------------------------------------- Supabase
 
-def http_get(url: str, timeout: int = 300, headers: dict | None = None, attempts: int = 3) -> bytes:
+def http_get(url: str, timeout: int = 300, headers: dict | None = None, attempts: int = 3,
+             max_bytes: int | None = None) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
     for attempt in range(attempts):
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                return response.read()
+                if max_bytes is None:
+                    return response.read()
+                # Stop early on a huge file (it would fill the runner's memory).
+                length = int(response.headers.get("Content-Length") or 0)
+                if length > max_bytes:
+                    raise FeedTooBig(length)
+                chunks, total = [], 0
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise FeedTooBig(total)
+                    chunks.append(chunk)
+                return b"".join(chunks)
         except urllib.error.HTTPError as error:
             # Refused or missing: asking again won't change it.
             if error.code in (400, 401, 403, 404, 406, 410) or attempt == attempts - 1:
@@ -603,7 +628,10 @@ def download_feed(feed: dict, start: int = 0) -> tuple[bytes, int]:
         extra = entry.get("headers", {}) if isinstance(entry, dict) else {}
         for agent in (USER_AGENT, BROWSER_AGENT):
             try:
-                data = http_get(url, headers={"User-Agent": agent, "Accept": "*/*", **extra}, attempts=2)
+                data = http_get(url, headers={"User-Agent": agent, "Accept": "*/*", **extra}, attempts=2,
+                                max_bytes=MAX_FEED_ZIP_BYTES)
+            except FeedTooBig as big:
+                raise RuntimeError(too_big_text(f"over {big.args[0] / 1e6:.0f} MB to download")) from None
             except urllib.error.HTTPError as error:
                 problems.append(f"{error.code} from {urllib.parse.urlsplit(url).netloc}")
                 if error.code not in (401, 403, 406, 429):
@@ -801,7 +829,18 @@ class GitHubReleases:
 
 # ---------------------------------------------------------------- main
 
+def too_big_text(detail: str) -> str:
+    return f"too big to read here ({detail}): a nationwide feed, to be split by region"
+
+
 def process(feed: dict, zip_bytes: bytes, today: dt.date):
+    # Small to download but huge unzipped: skip it before reading it.
+    try:
+        unzipped = sum(info.file_size for info in zipfile.ZipFile(io.BytesIO(zip_bytes)).infolist())
+    except zipfile.BadZipFile:
+        unzipped = 0
+    if unzipped > MAX_FEED_UNZIPPED_BYTES:
+        raise RuntimeError(too_big_text(f"{unzipped / 1e9:.1f} GB unzipped"))
     pack = build_pack(zip_bytes, feed, today)
     if pack is None:
         return None, None
