@@ -240,9 +240,13 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing = {}
+                  routing, no_roads = {}, set()
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-routing.none"):
+                          # No roads in OpenStreetMap there: no directions needed.
+                          no_roads.add(name[: -len("-routing.none")])
+                          continue
                       if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                           leftovers.append(name)
                           continue
@@ -274,6 +278,8 @@ jobs:
                       }
                       if code in routing:
                           entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
@@ -294,7 +300,7 @@ jobs:
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
-              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
               if no_directions:
                   lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
               if leftovers:
@@ -415,7 +421,7 @@ jobs:
             . ./retry.sh
             retry gh release download "$LIST_TAG" -R "$REPO" -p states.json -O current.json --clobber || echo '{"states":[]}' > current.json
             states=$(jq -c --slurpfile have current.json \
-              '[.features[].properties.code] - [$have[0].states[] | select(.routing != null) | .code]' \
+              '[.features[].properties.code] - [$have[0].states[] | select(.routing != null or .noRoads == true) | .code]' \
               "regions-$AREA.geojson")
           elif [ "$AREA" = us ]; then
             states=$(echo "$WANT" | tr 'a-z' 'A-Z' | tr -d ' ' | jq -Rc 'split(",") | map(select(length > 0))')
@@ -635,9 +641,13 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing = {}
+                  routing, no_roads = {}, set()
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-routing.none"):
+                          # No roads in OpenStreetMap there: no directions needed.
+                          no_roads.add(name[: -len("-routing.none")])
+                          continue
                       if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                           leftovers.append(name)
                           continue
@@ -669,6 +679,8 @@ jobs:
                       }
                       if code in routing:
                           entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
@@ -689,7 +701,7 @@ jobs:
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
-              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
               if no_directions:
                   lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
               if leftovers:
@@ -974,9 +986,13 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing = {}
+                  routing, no_roads = {}, set()
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-routing.none"):
+                          # No roads in OpenStreetMap there: no directions needed.
+                          no_roads.add(name[: -len("-routing.none")])
+                          continue
                       if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                           leftovers.append(name)
                           continue
@@ -1008,6 +1024,8 @@ jobs:
                       }
                       if code in routing:
                           entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
@@ -1028,7 +1046,7 @@ jobs:
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
-              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
               if no_directions:
                   lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
               if leftovers:
@@ -1113,6 +1131,7 @@ jobs:
           docker pull "$IMAGE"
           docker run --rm -v "$PWD/data:/data" --entrypoint /bin/bash "$IMAGE" -c '
             set -e
+            set -o pipefail
             cd /data
             config() {
               valhalla_build_config \
@@ -1134,7 +1153,16 @@ jobs:
               echo "No admin areas (fine)"
               config $extra
             fi
-            valhalla_build_tiles -c /data/valhalla.json /data/state.osm.pbf
+            if ! valhalla_build_tiles -c /data/valhalla.json /data/state.osm.pbf 2>&1 | tee /data/build.log; then
+              # Islands with no roads (Clipperton, Heard Island…): Valhalla
+              # stops when there is nothing to route on. No directions needed.
+              if grep -q "Finished with 0 routable ways" /data/build.log; then
+                echo "No roads in this region: no directions to build"
+                touch /data/NO_ROADS
+                exit 0
+              fi
+              exit 1
+            fi
             valhalla_build_extract -c /data/valhalla.json -v
             rm -rf /data/tiles
           '
@@ -1143,6 +1171,10 @@ jobs:
 
       - name: Compress ${{ matrix.state }} directions
         run: |
+          if [ -f data/NO_ROADS ]; then
+            echo "NO_ROADS=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
           tar_bytes=$(stat -c %s data/tiles.tar)
           echo "TAR_BYTES=$tar_bytes" >> "$GITHUB_ENV"
           # Raw DEFLATE: what the iPhone unpacks with Apple's Compression.
@@ -1169,6 +1201,13 @@ jobs:
         run: |
           . ./retry.sh
           version=$(echo "$IMAGE" | sed 's/.*://')
+          if [ "${NO_ROADS:-}" = 1 ]; then
+            # A small marker, so the app says "no roads" and MISSING skips it.
+            echo "$STATE has no roads in OpenStreetMap" > "$STATE-routing.none"
+            retry gh release upload "$TAG" "$STATE-routing.none#$BUILD no roads" -R "$REPO" --clobber
+            echo "$STATE has no roads: no directions"
+            exit 0
+          fi
           # Label "20261226 v3.9.2 491837440": build, Valhalla version and
           # unpacked size, read by the app.
           retry gh release upload "$TAG" "$STATE-routing.deflate#$BUILD v$version $TAR_BYTES" -R "$REPO" --clobber
@@ -1363,9 +1402,13 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing = {}
+                  routing, no_roads = {}, set()
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-routing.none"):
+                          # No roads in OpenStreetMap there: no directions needed.
+                          no_roads.add(name[: -len("-routing.none")])
+                          continue
                       if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                           leftovers.append(name)
                           continue
@@ -1397,6 +1440,8 @@ jobs:
                       }
                       if code in routing:
                           entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
@@ -1417,7 +1462,7 @@ jobs:
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
-              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
               if no_directions:
                   lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
               if leftovers:
