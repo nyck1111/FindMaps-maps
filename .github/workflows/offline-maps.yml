@@ -54,6 +54,7 @@ jobs:
       area: ${{ steps.area.outputs.area }}
       release: ${{ steps.area.outputs.release }}
       states: ${{ steps.list.outputs.states }}
+      pmtiles: ${{ steps.tool.outputs.url }}
     steps:
       - uses: actions/checkout@v5
 
@@ -308,6 +309,26 @@ jobs:
           if __name__ == "__main__":
               main(*sys.argv[1:5])
           PY
+          cat > retry.sh <<'SH'
+          # retry CMD…: runs a gh command again when GitHub says its request
+          # limit is reached (1,000 an hour for this repo's jobs), waiting longer
+          # each time (about 50 min in all).
+          retry() {
+            for wait in 60 180 300 600 900 900; do
+              if out=$("$@" 2>&1); then
+                [ -n "$out" ] && echo "$out"
+                return 0
+              fi
+              echo "$out" >&2
+              case "$out" in
+                *"rate limit"*|*"secondary rate"*|*"HTTP 5"*|*"timeout"*|*"connection reset"*)
+                  echo "GitHub is busy or the request limit is reached: waiting $wait s" >&2; sleep "$wait" ;;
+                *) return 1 ;;
+              esac
+            done
+            return 1
+          }
+          SH
 
       - name: Pick the area
         id: area
@@ -361,7 +382,24 @@ jobs:
             curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o index.json https://download.geofabrik.de/index-v1.json
           fi
           python3 -I select_regions.py "$AREA" index.json states.geojson "regions-$AREA.geojson"
-          gh release upload "$LIST_TAG" "regions-$AREA.geojson" -R "$REPO" --clobber
+          . ./retry.sh
+          retry gh release upload "$LIST_TAG" "regions-$AREA.geojson" -R "$REPO" --clobber
+
+      # The region list for this run's jobs (a run file, no GitHub API calls).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regions
+          path: regions-${{ steps.area.outputs.area }}.geojson
+          retention-days: 3
+
+      - name: Find the pmtiles tool
+        id: tool
+        run: |
+          # From the release page's redirect, not the API (saves requests).
+          tag=$(curl -fsSIL -o /dev/null -w '%{url_effective}' https://github.com/protomaps/go-pmtiles/releases/latest | sed 's#.*/tag/##')
+          version=${tag#v}
+          echo "url=https://github.com/protomaps/go-pmtiles/releases/download/$tag/go-pmtiles_${version}_Linux_x86_64.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "pmtiles $tag"
 
       - name: Pick the regions
         id: list
@@ -374,7 +412,8 @@ jobs:
           elif [ "$(echo "$WANT" | tr 'a-z' 'A-Z')" = "MISSING" ]; then
             # Regions of this area that don't have both a map and directions
             # in the app's list yet (after a run where some failed).
-            gh release download "$LIST_TAG" -R "$REPO" -p states.json -O current.json --clobber || echo '{"states":[]}' > current.json
+            . ./retry.sh
+            retry gh release download "$LIST_TAG" -R "$REPO" -p states.json -O current.json --clobber || echo '{"states":[]}' > current.json
             states=$(jq -c --slurpfile have current.json \
               '[.features[].properties.code] - [$have[0].states[] | select(.routing != null) | .code]' \
               "regions-$AREA.geojson")
@@ -665,17 +704,42 @@ jobs:
           if __name__ == "__main__":
               main(*sys.argv[1:5])
           PY
+          cat > retry.sh <<'SH'
+          # retry CMD…: runs a gh command again when GitHub says its request
+          # limit is reached (1,000 an hour for this repo's jobs), waiting longer
+          # each time (about 50 min in all).
+          retry() {
+            for wait in 60 180 300 600 900 900; do
+              if out=$("$@" 2>&1); then
+                [ -n "$out" ] && echo "$out"
+                return 0
+              fi
+              echo "$out" >&2
+              case "$out" in
+                *"rate limit"*|*"secondary rate"*|*"HTTP 5"*|*"timeout"*|*"connection reset"*)
+                  echo "GitHub is busy or the request limit is reached: waiting $wait s" >&2; sleep "$wait" ;;
+                *) return 1 ;;
+              esac
+            done
+            return 1
+          }
+          SH
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: regions
 
       - name: Install the pmtiles tool
+        env:
+          TOOL: ${{ needs.setup.outputs.pmtiles }}
         run: |
-          gh release download -R protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' -O pmtiles.tgz
+          curl -fsSL --retry 5 --retry-all-errors -o pmtiles.tgz "$TOOL"
           tar -xzf pmtiles.tgz pmtiles
           sudo mv pmtiles /usr/local/bin/
           pmtiles version
 
       - name: Cut ${{ matrix.state }}
         run: |
-          gh release download "$LIST_TAG" -R "$REPO" -p "regions-$AREA.geojson" --clobber
           jq --arg c "$STATE" '{type: "FeatureCollection", features: [.features[] | select(.properties.code == $c) | {type, properties: {code: .properties.code}, geometry}]}' \
             "regions-$AREA.geojson" > region.geojson
           if [ "$(jq '.features | length' region.geojson)" != "1" ]; then
@@ -702,30 +766,11 @@ jobs:
 
       - name: Upload ${{ matrix.state }}
         run: |
-          # Upload under a temporary name, then swap, so the old file stays
-          # downloadable until the new one is complete.
-          mv "$STATE.pmtiles" "$STATE-next.pmtiles"
-          gh release upload "$TAG" "$STATE-next.pmtiles" -R "$REPO" --clobber
-          assets=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets')
-          old=$(echo "$assets" | jq -r --arg n "$STATE.pmtiles" '.[] | select(.name == $n) | .id')
-          new=$(echo "$assets" | jq -r --arg n "$STATE-next.pmtiles" '.[] | select(.name == $n) | .id')
-          [ -n "$old" ] && gh api -X DELETE "repos/$REPO/releases/assets/$old"
-          gh api -X PATCH "repos/$REPO/releases/assets/$new" \
-            -f name="$STATE.pmtiles" -f label="$BUILD z$ZOOM" >/dev/null
+          . ./retry.sh
+          # One step: replaces the old file and sets the label ("20261225
+          # z14": the build and zoom the app reads). About 3 requests.
+          retry gh release upload "$TAG" "$STATE.pmtiles#$BUILD z$ZOOM" -R "$REPO" --clobber
           echo "$STATE uploaded ($BUILD, zoom $ZOOM)"
-
-      - name: Update the list for the app
-        # Right away, so FindMap sees this region without waiting for the
-        # slowest one (the publish job at the end writes it again).
-        continue-on-error: true
-        run: |
-          mkdir -p regions
-          gh release download "$LIST_TAG" -R "$REPO" -p 'regions-*.geojson' -D regions --clobber || true
-          # The US list always comes from states.geojson in the repo.
-          python3 -I select_regions.py us - states.geojson regions/regions-us.geojson
-          gh api "repos/$REPO/releases?per_page=100" --paginate --slurp > releases.json
-          python3 -I make_manifest.py releases.json regions states.json ""
-          gh release upload "$LIST_TAG" states.json -R "$REPO" --clobber
 
   directions:
     needs: setup
@@ -998,10 +1043,33 @@ jobs:
           if __name__ == "__main__":
               main(*sys.argv[1:5])
           PY
+          cat > retry.sh <<'SH'
+          # retry CMD…: runs a gh command again when GitHub says its request
+          # limit is reached (1,000 an hour for this repo's jobs), waiting longer
+          # each time (about 50 min in all).
+          retry() {
+            for wait in 60 180 300 600 900 900; do
+              if out=$("$@" 2>&1); then
+                [ -n "$out" ] && echo "$out"
+                return 0
+              fi
+              echo "$out" >&2
+              case "$out" in
+                *"rate limit"*|*"secondary rate"*|*"HTTP 5"*|*"timeout"*|*"connection reset"*)
+                  echo "GitHub is busy or the request limit is reached: waiting $wait s" >&2; sleep "$wait" ;;
+                *) return 1 ;;
+              esac
+            done
+            return 1
+          }
+          SH
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: regions
 
       - name: Download ${{ matrix.state }} from Geofabrik
         run: |
-          gh release download "$LIST_TAG" -R "$REPO" -p "regions-$AREA.geojson" --clobber
           pbf=$(jq -r --arg c "$STATE" '.features[] | select(.properties.code == $c) | .properties.pbf' "regions-$AREA.geojson")
           if [ -z "$pbf" ] || [ "$pbf" = null ]; then
             echo "::error::Unknown region code $STATE in $AREA"
@@ -1078,7 +1146,7 @@ jobs:
           tar_bytes=$(stat -c %s data/tiles.tar)
           echo "TAR_BYTES=$tar_bytes" >> "$GITHUB_ENV"
           # Raw DEFLATE: what the iPhone unpacks with Apple's Compression.
-          python3 -I - data/tiles.tar "$STATE-routing-next.deflate" <<'PY'
+          python3 -I - data/tiles.tar "$STATE-routing.deflate" <<'PY'
           import sys, zlib
           src, dst = sys.argv[1], sys.argv[2]
           packer = zlib.compressobj(6, zlib.DEFLATED, -15)
@@ -1090,7 +1158,7 @@ jobs:
                   fout.write(packer.compress(chunk))
               fout.write(packer.flush())
           PY
-          size=$(stat -c %s "$STATE-routing-next.deflate")
+          size=$(stat -c %s "$STATE-routing.deflate")
           echo "$STATE directions: $((tar_bytes / 1048576)) MB, $((size / 1048576)) MB to download"
           if [ "$size" -ge 2000000000 ]; then
             echo "::error::$STATE directions are too big for one GitHub file"
@@ -1099,28 +1167,12 @@ jobs:
 
       - name: Upload ${{ matrix.state }} directions
         run: |
-          gh release upload "$TAG" "$STATE-routing-next.deflate" -R "$REPO" --clobber
+          . ./retry.sh
           version=$(echo "$IMAGE" | sed 's/.*://')
-          assets=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets')
-          old=$(echo "$assets" | jq -r --arg n "$STATE-routing.deflate" '.[] | select(.name == $n) | .id')
-          new=$(echo "$assets" | jq -r --arg n "$STATE-routing-next.deflate" '.[] | select(.name == $n) | .id')
-          [ -n "$old" ] && gh api -X DELETE "repos/$REPO/releases/assets/$old"
-          gh api -X PATCH "repos/$REPO/releases/assets/$new" \
-            -f name="$STATE-routing.deflate" -f label="$BUILD v$version $TAR_BYTES" >/dev/null
+          # Label "20261226 v3.9.2 491837440": build, Valhalla version and
+          # unpacked size, read by the app.
+          retry gh release upload "$TAG" "$STATE-routing.deflate#$BUILD v$version $TAR_BYTES" -R "$REPO" --clobber
           echo "$STATE directions uploaded ($BUILD, Valhalla $version)"
-
-      - name: Update the list for the app
-        # Right away, so FindMap sees this region without waiting for the
-        # slowest one (the publish job at the end writes it again).
-        continue-on-error: true
-        run: |
-          mkdir -p regions
-          gh release download "$LIST_TAG" -R "$REPO" -p 'regions-*.geojson' -D regions --clobber || true
-          # The US list always comes from states.geojson in the repo.
-          python3 -I select_regions.py us - states.geojson regions/regions-us.geojson
-          gh api "repos/$REPO/releases?per_page=100" --paginate --slurp > releases.json
-          python3 -I make_manifest.py releases.json regions states.json ""
-          gh release upload "$LIST_TAG" states.json -R "$REPO" --clobber
 
   publish:
     needs: [setup, cut, directions]
@@ -1380,13 +1432,34 @@ jobs:
           if __name__ == "__main__":
               main(*sys.argv[1:5])
           PY
+          cat > retry.sh <<'SH'
+          # retry CMD…: runs a gh command again when GitHub says its request
+          # limit is reached (1,000 an hour for this repo's jobs), waiting longer
+          # each time (about 50 min in all).
+          retry() {
+            for wait in 60 180 300 600 900 900; do
+              if out=$("$@" 2>&1); then
+                [ -n "$out" ] && echo "$out"
+                return 0
+              fi
+              echo "$out" >&2
+              case "$out" in
+                *"rate limit"*|*"secondary rate"*|*"HTTP 5"*|*"timeout"*|*"connection reset"*)
+                  echo "GitHub is busy or the request limit is reached: waiting $wait s" >&2; sleep "$wait" ;;
+                *) return 1 ;;
+              esac
+            done
+            return 1
+          }
+          SH
 
       - name: Write the list for the app
         run: |
+          . ./retry.sh
           mkdir -p regions
-          gh release download "$LIST_TAG" -R "$REPO" -p 'regions-*.geojson' -D regions --clobber || true
+          retry gh release download "$LIST_TAG" -R "$REPO" -p 'regions-*.geojson' -D regions --clobber || true
           # The US list always comes from states.geojson in the repo.
           python3 -I select_regions.py us - states.geojson regions/regions-us.geojson
-          gh api "repos/$REPO/releases?per_page=100" --paginate --slurp > releases.json
+          retry gh api "repos/$REPO/releases?per_page=100" --paginate --slurp > releases.json
           python3 -I make_manifest.py releases.json regions states.json "$GITHUB_STEP_SUMMARY"
-          gh release upload "$LIST_TAG" states.json -R "$REPO" --clobber
+          retry gh release upload "$LIST_TAG" states.json -R "$REPO" --clobber
