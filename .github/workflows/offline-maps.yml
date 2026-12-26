@@ -1,6 +1,7 @@
-# Cuts one offline map file per state from the Protomaps daily planet
-# build (OpenStreetMap data) and puts them on the release "maps", with a
-# states.json list the FindMap app reads.
+# For each state: an offline map file (cut from the Protomaps daily
+# planet build) and offline directions (Valhalla routing tiles built from
+# the Geofabrik OpenStreetMap download). Both go on the release "maps",
+# with a states.json list the FindMap app reads.
 name: Offline maps
 
 on:
@@ -14,6 +15,14 @@ on:
       maxzoom:
         description: "Most detailed zoom (14 = street level; each level up about doubles the size)"
         default: "14"
+      parts:
+        description: "What to make"
+        type: choice
+        options: [both, maps, directions]
+        default: both
+      valhalla:
+        description: "Valhalla image (must match the version in the app: valhalla-mobile 0.6.6 = 3.9.2)"
+        default: "ghcr.io/valhalla/valhalla:3.9.2"
 
 permissions:
   contents: write
@@ -71,6 +80,7 @@ jobs:
 
   cut:
     needs: setup
+    if: (inputs.parts || 'both') != 'directions'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -132,8 +142,106 @@ jobs:
             -f name="$STATE.pmtiles" -f label="$BUILD z$ZOOM" >/dev/null
           echo "$STATE uploaded ($BUILD, zoom $ZOOM)"
 
+  directions:
+    needs: setup
+    if: (inputs.parts || 'both') != 'maps'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        state: ${{ fromJson(needs.setup.outputs.states) }}
+    env:
+      STATE: ${{ matrix.state }}
+      IMAGE: ${{ inputs.valhalla || 'ghcr.io/valhalla/valhalla:3.9.2' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ${{ matrix.state }} from Geofabrik
+        run: |
+          name=$(jq -r --arg c "$STATE" '.features[] | select(.properties.code == $c) | .properties.name' states.geojson)
+          if [ -z "$name" ]; then
+            echo "::error::Unknown state code $STATE"
+            exit 1
+          fi
+          slug=$(echo "$name" | tr 'A-Z' 'a-z' | tr ' ' '-')
+          mkdir -p data
+          curl -sfL --retry 3 -o data/state.osm.pbf "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf"
+          echo "$STATE: $(( $(stat -c %s data/state.osm.pbf) / 1048576 )) MB of OpenStreetMap data"
+          echo "BUILD=$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+
+      - name: Build ${{ matrix.state }} directions
+        run: |
+          docker pull "$IMAGE"
+          docker run --rm -v "$PWD/data:/data" --entrypoint /bin/bash "$IMAGE" -c '
+            set -e
+            cd /data
+            config() {
+              valhalla_build_config \
+                --mjolnir-tile-dir /data/tiles \
+                --mjolnir-tile-extract /data/tiles.tar \
+                --mjolnir-concurrency 4 \
+                "$@" > /data/valhalla.json
+            }
+            # Time zones and state borders make the turn rules and
+            # times better; the build still works without them.
+            extra=""
+            if valhalla_build_timezones > /data/tz.sqlite 2>/dev/null && [ -s /data/tz.sqlite ]; then
+              extra="--mjolnir-timezone /data/tz.sqlite"
+            else
+              echo "No time zones (fine)"
+            fi
+            config $extra --mjolnir-admin /data/admins.sqlite
+            if ! valhalla_build_admins -c /data/valhalla.json /data/state.osm.pbf; then
+              echo "No admin areas (fine)"
+              config $extra
+            fi
+            valhalla_build_tiles -c /data/valhalla.json /data/state.osm.pbf
+            valhalla_build_extract -c /data/valhalla.json -v
+            rm -rf /data/tiles
+          '
+          sudo chown -R "$(id -u)" data
+          ls -la data
+
+      - name: Compress ${{ matrix.state }} directions
+        run: |
+          tar_bytes=$(stat -c %s data/tiles.tar)
+          echo "TAR_BYTES=$tar_bytes" >> "$GITHUB_ENV"
+          # Raw DEFLATE: what the iPhone unpacks with Apple's Compression.
+          python3 -I - data/tiles.tar "$STATE-routing-next.deflate" <<'PY'
+          import sys, zlib
+          src, dst = sys.argv[1], sys.argv[2]
+          packer = zlib.compressobj(6, zlib.DEFLATED, -15)
+          with open(src, "rb") as fin, open(dst, "wb") as fout:
+              while True:
+                  chunk = fin.read(8 << 20)
+                  if not chunk:
+                      break
+                  fout.write(packer.compress(chunk))
+              fout.write(packer.flush())
+          PY
+          size=$(stat -c %s "$STATE-routing-next.deflate")
+          echo "$STATE directions: $((tar_bytes / 1048576)) MB, $((size / 1048576)) MB to download"
+          if [ "$size" -ge 2000000000 ]; then
+            echo "::error::$STATE directions are too big for one GitHub file"
+            exit 1
+          fi
+
+      - name: Upload ${{ matrix.state }} directions
+        run: |
+          gh release upload "$TAG" "$STATE-routing-next.deflate" -R "$REPO" --clobber
+          version=$(echo "$IMAGE" | sed 's/.*://')
+          assets=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets')
+          old=$(echo "$assets" | jq -r --arg n "$STATE-routing.deflate" '.[] | select(.name == $n) | .id')
+          new=$(echo "$assets" | jq -r --arg n "$STATE-routing-next.deflate" '.[] | select(.name == $n) | .id')
+          [ -n "$old" ] && gh api -X DELETE "repos/$REPO/releases/assets/$old"
+          gh api -X PATCH "repos/$REPO/releases/assets/$new" \
+            -f name="$STATE-routing.deflate" -f label="$BUILD v$version $TAR_BYTES" >/dev/null
+          echo "$STATE directions uploaded ($BUILD, Valhalla $version)"
+
   publish:
-    needs: [setup, cut]
+    needs: [setup, cut, directions]
     if: always() && needs.setup.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -162,10 +270,28 @@ jobs:
                       for feature in json.load(f)["features"]
                   }
 
+              # Directions files first, to attach to their state.
+              routing = {}
+              for asset in release.get("assets", []):
+                  name = asset["name"]
+                  if not name.endswith("-routing.deflate"):
+                      continue
+                  # The label is "20261201 v3.9.2 1534567890": the build,
+                  # the Valhalla version and the unpacked size.
+                  label = (asset.get("label") or "").split()
+                  if len(label) < 3 or not label[2].isdigit():
+                      continue
+                  routing[name[: -len("-routing.deflate")]] = {
+                      "bytes": asset["size"],
+                      "tarBytes": int(label[2]),
+                      "build": label[0],
+                      "engine": label[1].lstrip("v"),
+                  }
+
               states, leftovers = [], []
               for asset in release.get("assets", []):
                   name = asset["name"]
-                  if name.endswith("-next.pmtiles"):
+                  if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                       leftovers.append(name)
                       continue
                   if not name.endswith(".pmtiles"):
@@ -186,6 +312,8 @@ jobs:
                       "maxzoom": zoom,
                       "bbox": region["bbox"],
                   })
+                  if code in routing:
+                      states[-1]["routing"] = routing[code]
 
               states.sort(key=lambda s: s["name"])
               manifest = {
@@ -197,19 +325,24 @@ jobs:
                   json.dump(manifest, f, separators=(",", ":"))
 
               missing = sorted(set(regions) - {s["code"] for s in states})
-              total = sum(s["bytes"] for s in states)
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
               lines = [
                   "## Offline maps",
                   "",
                   f"{len(states)} states on the release, {total / 1e9:.1f} GB in all.",
                   "",
-                  "| State | Size | Map of | Zoom |",
-                  "|---|---|---|---|",
+                  "| State | Map | Directions | Map of | Directions of |",
+                  "|---|---|---|---|---|",
               ]
               lines += [
-                  f"| {s['name']} | {s['bytes'] / 1e6:.0f} MB | {s['build']} | {s['maxzoom']} |"
+                  f"| {s['name']} | {s['bytes'] / 1e6:.0f} MB | "
+                  + (f"{s['routing']['bytes'] / 1e6:.0f} MB | {s['build']} | {s['routing']['build']} |"
+                     if "routing" in s else f"none | {s['build']} | |")
                   for s in states
               ]
+              no_directions = sorted(s["code"] for s in states if "routing" not in s)
+              if no_directions:
+                  lines += ["", "**No directions yet:** " + ", ".join(no_directions)]
               if missing:
                   lines += ["", "**Not on the release yet:** " + ", ".join(missing)]
               if leftovers:
