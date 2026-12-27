@@ -49,7 +49,8 @@ jobs:
           echo "Made $(date -u +%Y-%m-%d). If a package is gone from GitHub: point Xcode at the fork on github.com/nyck1111, and if its prebuilt framework is gone too, use the zip below (same checksum)." >> out/PACKAGES.md
 
           backup() {
-            url="$1"; version="$2"; depth="$3"
+            # local: this calls itself for each package it needs.
+            local url="$1" version="$2" depth="$3" name dir label target binary_url checksums file got dep_url dep_version license
             name=$(basename "$url" .git)
             dir="src-$name"
             [ -d "$dir" ] && return 0
@@ -69,26 +70,40 @@ jobs:
               echo "- Source: \`$label-source.tar.gz\`"
             } >> out/PACKAGES.md
 
-            # Prebuilt frameworks: .binaryTarget(name: "...", url: "...", checksum: "...")
+            # Prebuilt frameworks (.binaryTarget with a url, written out or
+            # in a variable with the version in it) and the packages it
+            # needs, from Package.swift.
             if [ -f "$dir/Package.swift" ]; then
-              python3 -I - "$dir/Package.swift" > binaries.txt <<'PY'
+              python3 -I - "$dir/Package.swift" binaries.txt deps.txt <<'PY'
           import re, sys
           text = open(sys.argv[1]).read()
-          for m in re.finditer(r'\.binaryTarget\s*\((.*?)\)', text, re.S):
-              body = m.group(1)
-              name = re.search(r'name\s*:\s*"([^"]+)"', body)
-              url = re.search(r'url\s*:\s*"([^"]+)"', body)
-              checksum = re.search(r'checksum\s*:\s*"([^"]+)"', body)
-              if url:
-                  print(name.group(1) if name else "binary", url.group(1), checksum.group(1) if checksum else "")
+          # let version = "0.6.6" (for "...download/\(version)/...")
+          values = dict(re.findall(r'let\s+(\w+)\s*(?::\s*String)?\s*=\s*"([^"]*)"', text))
+          def fill(s):
+              return re.sub(r'\\\((\w+)\)', lambda m: values.get(m.group(1), m.group(0)), s)
+          zips = []
+          for raw in re.findall(r'"(https://[^"]+\.zip)"', text):
+              url = fill(raw)
+              if url not in zips and "\\(" not in url:
+                  zips.append(url)
+          checksums = re.findall(r'"([0-9a-f]{64})"', text)
+          names = re.findall(r'\.binaryTarget\s*\(\s*name\s*:\s*"([^"]+)"', text)
+          with open(sys.argv[2], "w") as out:
+              for i, url in enumerate(zips):
+                  name = names[min(i, len(names) - 1)] if names else "binary"
+                  out.write(f"{name} {url} {' '.join(checksums) or '-'}\n")
+          with open(sys.argv[3], "w") as out:
+              for m in re.finditer(r'\.package\s*\(\s*(?:name\s*:\s*"[^"]*"\s*,\s*)?url\s*:\s*"([^"]+)"(.*?)\)\s*\)?\s*,', text, re.S):
+                  version = re.search(r'(?:exact|from)\s*:\s*"([^"]+)"', m.group(2))
+                  out.write(f"{m.group(1)} {version.group(1) if version else ''}\n")
           PY
-              while read -r target binary_url checksum; do
+              while read -r target binary_url checksums; do
                 file="$label-$target.zip"
                 echo "   $target: $binary_url"
                 curl -fsSL --retry 3 -o "out/$file" "$binary_url"
                 got=$(sha256sum "out/$file" | cut -d' ' -f1)
-                if [ -n "$checksum" ] && [ "$got" != "$checksum" ]; then
-                  echo "::error::$file checksum doesn't match Package.swift ($got vs $checksum)"
+                if [ "$checksums" != "-" ] && ! echo " $checksums " | grep -q " $got "; then
+                  echo "::error::$file checksum doesn't match Package.swift ($got)"
                   exit 1
                 fi
                 {
@@ -98,22 +113,23 @@ jobs:
                 } >> out/PACKAGES.md
               done < binaries.txt
 
-              # The packages it needs, one level down (their main branch
-              # unless it names a version).
+            for license in LICENSE LICENSE.md LICENSE.txt; do
+                if [ -f "$dir/$license" ]; then
+                  cp "$dir/$license" "out/$label-$license"
+                  echo "- License: \`$label-$license\`" >> out/PACKAGES.md
+                fi
+              done
+
+              # The packages it needs, one level down ("from" versions are
+              # the lowest it accepts; Xcode may use a newer one).
               if [ "$depth" -lt 2 ]; then
-                { grep -oE '\.package\([^)]*url:[[:space:]]*"[^"]+"[^)]*\)' "$dir/Package.swift" || true; } | while read -r line; do
-                  dep_url=$(echo "$line" | sed -E 's/.*url:[[:space:]]*"([^"]+)".*/\1/')
-                  dep_version=$(echo "$line" | sed -nE 's/.*(exact|from):[[:space:]]*"([^"]+)".*/\2/p')
+                cp deps.txt "deps-$name.txt"
+                while read -r dep_url dep_version; do
+                  [ -z "$dep_url" ] && continue
                   backup "$dep_url" "$dep_version" $((depth + 1))
-                done
+                done < "deps-$name.txt"
               fi
             fi
-            for license in LICENSE LICENSE.md LICENSE.txt; do
-              if [ -f "$dir/$license" ]; then
-                cp "$dir/$license" "out/$label-$license"
-                echo "- License: \`$label-$license\`" >> out/PACKAGES.md
-              fi
-            done
           }
 
           while read -r url version; do
