@@ -1,6 +1,7 @@
 # Offline maps for FindMap, one area at a time (the US, or a continent).
 # For each region: an offline map file (cut from the Protomaps daily
-# planet build), offline directions (Valhalla routing tiles built from
+# planet build), FindMap's own map file (XX-fm.pmtiles, made from the
+# Geofabrik OpenStreetMap download with FindMapTiles), offline directions (Valhalla routing tiles built from
 # the Geofabrik OpenStreetMap download) and a search file (addresses,
 # streets and places from the same download, in SQLite). The US goes on the release
 # "maps", each continent on "maps-<area>"; states.json on "maps" lists
@@ -27,8 +28,10 @@ on:
       parts:
         description: "What to make"
         type: choice
-        # all = map + directions + search; both = map + directions.
-        options: [all, both, maps, directions, search]
+        # all = classic map + FindMap map + directions + search;
+        # findmap = FindMap map + directions + search (no Protomaps);
+        # own = FindMap map only; both = classic map + directions.
+        options: [all, findmap, own, both, maps, directions, search]
         default: all
       valhalla:
         description: "Valhalla image (must match the version in the app: valhalla-mobile 0.6.6 = 3.9.2)"
@@ -269,9 +272,16 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads, search = {}, set(), {}
+                  routing, no_roads, search, own = {}, set(), {}, {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-fm.pmtiles"):
+                          # FindMap's own map. Label "20261228 v1": build, tile layout version.
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          version = int(label[1][1:]) if len(label) > 1 and label[1][1:].isdigit() else 1
+                          own[name[: -len("-fm.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": version}
+                          continue
                       if name.endswith("-routing.none"):
                           # No roads in OpenStreetMap there: no directions needed.
                           no_roads.add(name[: -len("-routing.none")])
@@ -297,7 +307,7 @@ jobs:
                               }
                   for asset in release.get("assets", []):
                       name = asset["name"]
-                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles"):
+                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles"):
                           continue
                       code = name[: -len(".pmtiles")]
                       region = regions.get(code)
@@ -319,24 +329,48 @@ jobs:
                           entry["noRoads"] = True
                       if code in search:
                           entry["search"] = search[code]
+                      if code in own:
+                          entry["own"] = own[code]
+                      entries[code] = entry
+                  # Regions with only FindMap's own map (no classic file made).
+                  for code, info in own.items():
+                      region = regions.get(code)
+                      if code in entries or not region or region.get("release", "maps") != tag:
+                          continue
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": info["bytes"],
+                          "build": info["build"], "maxzoom": 14, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                          "own": info, "noClassic": True,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
               manifest = {
                   "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                  "source": "Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
+                  "source": "FindMap's own map, Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
                   "states": states,
               }
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
+              total = sum((0 if s.get("noClassic") else s["bytes"]) + s.get("own", {}).get("bytes", 0)
+                          + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
               lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
               for group in sorted({s["group"] for s in states}):
                   in_group = [s for s in states if s["group"] == group]
                   with_directions = sum(1 for s in in_group if "routing" in s)
                   with_search = sum(1 for s in in_group if "search" in s)
-                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search")
+                  with_own = sum(1 for s in in_group if "own" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search, "
+                               f"{with_own} with the FindMap map")
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
@@ -346,6 +380,15 @@ jobs:
               no_search = sorted(s["code"] for s in states if "search" not in s)
               if no_search and len(no_search) < len(states):
                   lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
+              with_both = [s for s in states if "own" in s and not s.get("noClassic")]
+              if with_both:
+                  old = sum(s["bytes"] for s in with_both)
+                  new = sum(s["own"]["bytes"] for s in with_both)
+                  lines += ["", f"**FindMap maps vs classic** ({len(with_both)} regions with both): "
+                                f"{new / 1e9:.2f} GB vs {old / 1e9:.2f} GB ({100 * new / old:.0f}%)"]
+              no_own = sorted(s["code"] for s in states if "own" not in s)
+              if no_own and len(no_own) < len(states):
+                  lines += ["", f"**No FindMap map yet ({len(no_own)}):** " + ", ".join(no_own[:80]) + (" …" if len(no_own) > 80 else "")]
               if leftovers:
                   lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
@@ -879,7 +922,8 @@ jobs:
             retry gh release download "$LIST_TAG" -R "$REPO" -p states.json -O current.json --clobber || echo '{"states":[]}' > current.json
             case "${PARTS:-all}" in
               search) done_filter='select(.search != null)' ;;
-              all) done_filter='select((.routing != null or .noRoads == true) and .search != null)' ;;
+              own) done_filter='select(.own != null)' ;;
+              all|findmap) done_filter='select((.routing != null or .noRoads == true) and .search != null and .own != null)' ;;
               *) done_filter='select(.routing != null or .noRoads == true)' ;;
             esac
             states=$(jq -c --slurpfile have current.json \
@@ -1130,9 +1174,16 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads, search = {}, set(), {}
+                  routing, no_roads, search, own = {}, set(), {}, {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-fm.pmtiles"):
+                          # FindMap's own map. Label "20261228 v1": build, tile layout version.
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          version = int(label[1][1:]) if len(label) > 1 and label[1][1:].isdigit() else 1
+                          own[name[: -len("-fm.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": version}
+                          continue
                       if name.endswith("-routing.none"):
                           # No roads in OpenStreetMap there: no directions needed.
                           no_roads.add(name[: -len("-routing.none")])
@@ -1158,7 +1209,7 @@ jobs:
                               }
                   for asset in release.get("assets", []):
                       name = asset["name"]
-                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles"):
+                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles"):
                           continue
                       code = name[: -len(".pmtiles")]
                       region = regions.get(code)
@@ -1180,24 +1231,48 @@ jobs:
                           entry["noRoads"] = True
                       if code in search:
                           entry["search"] = search[code]
+                      if code in own:
+                          entry["own"] = own[code]
+                      entries[code] = entry
+                  # Regions with only FindMap's own map (no classic file made).
+                  for code, info in own.items():
+                      region = regions.get(code)
+                      if code in entries or not region or region.get("release", "maps") != tag:
+                          continue
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": info["bytes"],
+                          "build": info["build"], "maxzoom": 14, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                          "own": info, "noClassic": True,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
               manifest = {
                   "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                  "source": "Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
+                  "source": "FindMap's own map, Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
                   "states": states,
               }
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
+              total = sum((0 if s.get("noClassic") else s["bytes"]) + s.get("own", {}).get("bytes", 0)
+                          + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
               lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
               for group in sorted({s["group"] for s in states}):
                   in_group = [s for s in states if s["group"] == group]
                   with_directions = sum(1 for s in in_group if "routing" in s)
                   with_search = sum(1 for s in in_group if "search" in s)
-                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search")
+                  with_own = sum(1 for s in in_group if "own" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search, "
+                               f"{with_own} with the FindMap map")
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
@@ -1207,6 +1282,15 @@ jobs:
               no_search = sorted(s["code"] for s in states if "search" not in s)
               if no_search and len(no_search) < len(states):
                   lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
+              with_both = [s for s in states if "own" in s and not s.get("noClassic")]
+              if with_both:
+                  old = sum(s["bytes"] for s in with_both)
+                  new = sum(s["own"]["bytes"] for s in with_both)
+                  lines += ["", f"**FindMap maps vs classic** ({len(with_both)} regions with both): "
+                                f"{new / 1e9:.2f} GB vs {old / 1e9:.2f} GB ({100 * new / old:.0f}%)"]
+              no_own = sorted(s["code"] for s in states if "own" not in s)
+              if no_own and len(no_own) < len(states):
+                  lines += ["", f"**No FindMap map yet ({len(no_own)}):** " + ", ".join(no_own[:80]) + (" …" if len(no_own) > 80 else "")]
               if leftovers:
                   lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
@@ -1719,8 +1803,10 @@ jobs:
       TAG: ${{ needs.setup.outputs.release }}
       IMAGE: ${{ inputs.valhalla || 'ghcr.io/valhalla/valhalla:3.9.2' }}
       # Directions unless only search was asked for; search for all/search.
-      MAKE_DIRECTIONS: ${{ (inputs.parts || 'all') != 'search' }}
-      MAKE_SEARCH: ${{ contains(fromJson('["all","search"]'), inputs.parts || 'all') }}
+      MAKE_DIRECTIONS: ${{ contains(fromJson('["all","findmap","both","directions"]'), inputs.parts || 'all') }}
+      MAKE_SEARCH: ${{ contains(fromJson('["all","findmap","search"]'), inputs.parts || 'all') }}
+      MAKE_OWN: ${{ contains(fromJson('["all","findmap","own"]'), inputs.parts || 'all') }}
+      PLANETILER: https://github.com/onthegomap/planetiler/releases/download/v0.12.0/planetiler.jar
     steps:
       - uses: actions/checkout@v5
 
@@ -1933,9 +2019,16 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads, search = {}, set(), {}
+                  routing, no_roads, search, own = {}, set(), {}, {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-fm.pmtiles"):
+                          # FindMap's own map. Label "20261228 v1": build, tile layout version.
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          version = int(label[1][1:]) if len(label) > 1 and label[1][1:].isdigit() else 1
+                          own[name[: -len("-fm.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": version}
+                          continue
                       if name.endswith("-routing.none"):
                           # No roads in OpenStreetMap there: no directions needed.
                           no_roads.add(name[: -len("-routing.none")])
@@ -1961,7 +2054,7 @@ jobs:
                               }
                   for asset in release.get("assets", []):
                       name = asset["name"]
-                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles"):
+                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles"):
                           continue
                       code = name[: -len(".pmtiles")]
                       region = regions.get(code)
@@ -1983,24 +2076,48 @@ jobs:
                           entry["noRoads"] = True
                       if code in search:
                           entry["search"] = search[code]
+                      if code in own:
+                          entry["own"] = own[code]
+                      entries[code] = entry
+                  # Regions with only FindMap's own map (no classic file made).
+                  for code, info in own.items():
+                      region = regions.get(code)
+                      if code in entries or not region or region.get("release", "maps") != tag:
+                          continue
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": info["bytes"],
+                          "build": info["build"], "maxzoom": 14, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                          "own": info, "noClassic": True,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
               manifest = {
                   "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                  "source": "Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
+                  "source": "FindMap's own map, Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
                   "states": states,
               }
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
+              total = sum((0 if s.get("noClassic") else s["bytes"]) + s.get("own", {}).get("bytes", 0)
+                          + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
               lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
               for group in sorted({s["group"] for s in states}):
                   in_group = [s for s in states if s["group"] == group]
                   with_directions = sum(1 for s in in_group if "routing" in s)
                   with_search = sum(1 for s in in_group if "search" in s)
-                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search")
+                  with_own = sum(1 for s in in_group if "own" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search, "
+                               f"{with_own} with the FindMap map")
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
@@ -2010,6 +2127,15 @@ jobs:
               no_search = sorted(s["code"] for s in states if "search" not in s)
               if no_search and len(no_search) < len(states):
                   lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
+              with_both = [s for s in states if "own" in s and not s.get("noClassic")]
+              if with_both:
+                  old = sum(s["bytes"] for s in with_both)
+                  new = sum(s["own"]["bytes"] for s in with_both)
+                  lines += ["", f"**FindMap maps vs classic** ({len(with_both)} regions with both): "
+                                f"{new / 1e9:.2f} GB vs {old / 1e9:.2f} GB ({100 * new / old:.0f}%)"]
+              no_own = sorted(s["code"] for s in states if "own" not in s)
+              if no_own and len(no_own) < len(states):
+                  lines += ["", f"**No FindMap map yet ({len(no_own)}):** " + ", ".join(no_own[:80]) + (" …" if len(no_own) > 80 else "")]
               if leftovers:
                   lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
@@ -2435,6 +2561,570 @@ jobs:
           if __name__ == "__main__":
               main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
           PY
+          mkdir -p fmtiles/com/findmap/tiles
+          cat > fmtiles/com/findmap/tiles/FindMapTiles.java <<'JAVA'
+          package com.findmap.tiles;
+
+          import com.onthegomap.planetiler.FeatureCollector;
+          import com.onthegomap.planetiler.FeatureMerge;
+          import com.onthegomap.planetiler.Planetiler;
+          import com.onthegomap.planetiler.Profile;
+          import com.onthegomap.planetiler.VectorTile;
+          import com.onthegomap.planetiler.config.Arguments;
+          import com.onthegomap.planetiler.geo.GeometryException;
+          import com.onthegomap.planetiler.geo.GeometryPipeline;
+          import com.onthegomap.planetiler.stats.Stats;
+          import com.onthegomap.planetiler.reader.SourceFeature;
+          import com.onthegomap.planetiler.reader.osm.OsmElement;
+          import com.onthegomap.planetiler.reader.osm.OsmRelationInfo;
+          import com.onthegomap.planetiler.util.ZoomFunction;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+
+          /**
+           * FindMap's own map tiles, made straight from OpenStreetMap.
+           *
+           * Only what FindMap draws is kept, with short names and no extra fields:
+           * one local name (no 40 other languages), no sort or min-zoom numbers,
+           * road pieces with the same look joined into one line, and fields and
+           * small shapes added only at the zooms where they show.
+           *
+           * Layers (the style in FindMap/Resources reads exactly these):
+           *   earth     land (everything not sea)
+           *   water     lakes, rivers (areas)              c = lake | river | pool
+           *   waterway  rivers, canals, streams (lines)    c, name
+           *   land      parks, woods, farms, towns...      c
+           *   parking   parking lots                       c = lot | garage, private
+           *   building  building outlines (z13+)           c = (only for special ones)
+           *   road      roads, paths, rail, ferries        c, name, ref, net, link, oneway, br, private, svc
+           *   border    country and state lines            lvl = 2 | 4
+           *   place     cities, towns, neighbourhoods      c, name, r (rank)
+           *   label     names of complexes and buildings   c, name
+           *   poi       places a driver looks for          c, name
+           *   addr      house numbers (z14)                n
+           *   gate      entrances and gates (z14)          c = entrance | gate | barrier, private
+           */
+          public class FindMapTiles implements Profile {
+
+            private static final Stats STATS = Stats.inMemory();
+
+            // ---------- borders (country and state lines come from relations) ----------
+
+            private record Border(long id, int level) implements OsmRelationInfo {}
+
+            @Override
+            public List<OsmRelationInfo> preprocessOsmRelation(OsmElement.Relation relation) {
+              if (relation.hasTag("type", "boundary") && relation.hasTag("boundary", "administrative")) {
+                String level = relation.getString("admin_level", "");
+                if (level.equals("2") || level.equals("4")) {
+                  return List.of(new Border(relation.id(), Integer.parseInt(level)));
+                }
+              }
+              return null;
+            }
+
+            // ---------- helpers ----------
+
+            private static String name(SourceFeature f) {
+              String n = f.getString("name");
+              if (n == null || n.isBlank()) n = f.getString("name:en");
+              return n == null || n.isBlank() ? null : n.strip();
+            }
+
+            private static boolean isPrivate(SourceFeature f) {
+              return f.hasTag("access", "private", "no", "customers", "delivery", "permit", "residents")
+                || f.hasTag("motor_vehicle", "private", "no")
+                || f.hasTag("motorcar", "private", "no");
+            }
+
+            /** The zoom where an area of this size is about `pixels` wide. */
+            private static int zoomForArea(SourceFeature f, double pixels, int floor, int ceil) {
+              try {
+                double size = Math.sqrt(f.area()); // world units (0..1)
+                if (size <= 0) return ceil;
+                int z = (int) Math.ceil(Math.log(pixels / (size * 256)) / Math.log(2));
+                return Math.max(floor, Math.min(ceil, z));
+              } catch (GeometryException e) {
+                return ceil;
+              }
+            }
+
+            private static final Set<String> ROADS_MINOR = Set.of(
+              "residential", "unclassified", "living_street", "road", "busway", "track");
+            private static final Set<String> ROADS_PATH = Set.of(
+              "footway", "path", "cycleway", "steps", "bridleway", "pedestrian", "corridor");
+
+            // ---------- every OpenStreetMap thing passes through here ----------
+
+            @Override
+            public void processFeature(SourceFeature f, FeatureCollector out) {
+              if (f.getSource().equals("earth")) {
+                // Land (the sea is the background color): from OpenStreetMap's
+                // coastline, made into areas by osmdata.openstreetmap.de.
+                out.polygon("earth").setZoomRange(0, 14)
+                  .setPixelToleranceBelowZoom(13, 0.25).setMinPixelSize(0).setBufferPixels(4);
+                return;
+              }
+
+              if (f.isPoint()) {
+                points(f, out);
+                return;
+              }
+
+              if (f.canBePolygon()) {
+                areas(f, out);
+              }
+
+              if (f.canBeLine()) {
+                lines(f, out);
+              }
+            }
+
+            // ---------- points ----------
+
+            private void points(SourceFeature f, FeatureCollector out) {
+              String name = name(f);
+
+              if (f.hasTag("place") && name != null) {
+                String p = f.getString("place");
+                int min = switch (p) {
+                  case "country" -> 2;
+                  case "state" -> 4;
+                  case "city" -> 5;
+                  case "town" -> 8;
+                  case "suburb", "borough", "quarter" -> 11;
+                  case "village" -> 10;
+                  case "hamlet", "neighbourhood", "isolated_dwelling" -> 13;
+                  case "locality" -> 14;
+                  default -> -1;
+                };
+                if (min < 0) return;
+                long pop = 0;
+                try { pop = Long.parseLong(f.getString("population", "0").replaceAll("[^0-9]", "")); } catch (NumberFormatException ignored) {}
+                int rank = switch (p) {
+                  case "country" -> 0;
+                  case "state" -> 1;
+                  case "city" -> pop > 1_000_000 ? 2 : 3;
+                  case "town" -> 4;
+                  case "village", "suburb", "borough" -> 5;
+                  default -> 6;
+                };
+                if (p.equals("city") && pop > 0 && pop < 50_000) min = 7;
+                out.point("place").setAttr("c", p).setAttr("name", name).setAttr("r", rank)
+                  .setZoomRange(min, 14).setSortKey(rank * 100 - (int) Math.min(99, pop / 50_000))
+                  .setPointLabelGridSizeAndLimit(12, 64, 6).setBufferPixels(64);
+                return;
+              }
+
+              String house = f.getString("addr:housenumber");
+              if (house != null && !house.isBlank()) {
+                out.point("addr").setAttr("n", house.strip()).setZoomRange(14, 14).setBufferPixels(8);
+              }
+
+              if (f.hasTag("entrance") || f.hasTag("barrier", "gate", "lift_gate", "swing_gate", "sliding_gate", "bollard", "chain")) {
+                String c = f.hasTag("entrance") ? "entrance" : f.hasTag("barrier", "gate", "lift_gate", "swing_gate", "sliding_gate") ? "gate" : "barrier";
+                var g = out.point("gate").setAttr("c", c).setZoomRange(14, 14).setBufferPixels(8);
+                if (f.hasTag("entrance", "service", "garage")) g.setAttr("svc", 1);
+                if (isPrivate(f)) g.setAttr("private", 1);
+                String ref = f.getString("ref");
+                if (ref == null) ref = f.getString("addr:unit");
+                if (ref != null && ref.length() <= 8) g.setAttr("ref", ref);
+              }
+
+              if (f.hasTag("highway", "traffic_signals")) {
+                out.point("gate").setAttr("c", "signal").setZoomRange(14, 14).setBufferPixels(8);
+              }
+
+              poi(f, out, name, 0);
+            }
+
+            /** Places a driver looks for; `area` > 0 for ones drawn from an outline. */
+            private void poi(SourceFeature f, FeatureCollector out, String name, double area) {
+              String c = poiClass(f);
+              if (c == null) return;
+              if (name == null && !c.equals("fuel") && !c.equals("parking") && !c.equals("charging") && !c.equals("toilets")) return;
+              int min = switch (c) {
+                case "airport" -> 9;
+                case "hospital", "university" -> 12;
+                case "fuel", "station", "mall", "stadium" -> 13;
+                default -> 14;
+              };
+              var p = (area > 0 ? out.pointOnSurface("poi") : out.point("poi"))
+                .setAttr("c", c).setAttr("name", name).setZoomRange(min, 14).setBufferPixels(32);
+              if (min < 14) p.setPointLabelGridSizeAndLimit(13, 64, 4);
+              String brand = f.getString("brand");
+              if (c.equals("fuel") && brand != null && name == null) p.setAttr("name", brand);
+            }
+
+            private static String poiClass(SourceFeature f) {
+              String amenity = f.getString("amenity", "");
+              switch (amenity) {
+                case "fuel": return "fuel";
+                case "charging_station": return "charging";
+                case "parking": return f.hasTag("parking", "underground") ? null : "parking";
+                case "restaurant": return "restaurant";
+                case "fast_food", "food_court": return "fast_food";
+                case "cafe", "ice_cream": return "cafe";
+                case "bar", "pub", "biergarten", "nightclub": return "bar";
+                case "pharmacy": return "pharmacy";
+                case "hospital": return "hospital";
+                case "clinic", "doctors", "dentist": return "clinic";
+                case "school", "kindergarten": return "school";
+                case "university", "college": return "university";
+                case "bank": return "bank";
+                case "post_office": return "post";
+                case "police": return "police";
+                case "fire_station": return "fire";
+                case "library": return "library";
+                case "place_of_worship": return "worship";
+                case "toilets": return "toilets";
+                case "townhall", "courthouse": return "civic";
+                case "cinema", "theatre", "arts_centre": return "theatre";
+                case "car_wash": return "car";
+                default: break;
+              }
+              String shop = f.getString("shop", "");
+              switch (shop) {
+                case "": break;
+                case "supermarket", "greengrocer", "wholesale": return "grocery";
+                case "convenience", "kiosk", "alcohol", "beverages": return "convenience";
+                case "mall", "department_store": return "mall";
+                case "car_repair", "tyres", "car_parts", "car": return "car";
+                case "bakery", "pastry", "deli", "butcher": return "bakery";
+                case "chemist": return "pharmacy";
+                default: return "shop";
+              }
+              if (f.hasTag("tourism", "hotel", "motel", "hostel", "guest_house")) return "hotel";
+              if (f.hasTag("tourism", "museum", "attraction", "zoo", "theme_park", "aquarium", "gallery")) return "attraction";
+              if (f.hasTag("aeroway", "aerodrome") && f.hasTag("iata")) return "airport";
+              if (f.hasTag("railway", "station") || f.hasTag("public_transport", "station") || f.hasTag("amenity", "bus_station")) return "station";
+              if (f.hasTag("leisure", "stadium")) return "stadium";
+              if (f.hasTag("leisure", "fitness_centre", "sports_centre")) return "gym";
+              if (f.hasTag("office") && !f.hasTag("office", "yes")) return "office";
+              if (f.hasTag("craft")) return "shop";
+              return null;
+            }
+
+            // ---------- areas ----------
+
+            private void areas(SourceFeature f, FeatureCollector out) {
+              String name = name(f);
+
+              // Water
+              if (f.hasTag("natural", "water") || f.hasTag("waterway", "riverbank", "dock") || f.hasTag("landuse", "reservoir", "basin")
+                || f.hasTag("leisure", "swimming_pool")) {
+                if (f.hasTag("water", "wastewater")) return;
+                String c = f.hasTag("leisure", "swimming_pool") ? "pool"
+                  : f.hasTag("water", "river", "canal", "stream") || f.hasTag("waterway", "riverbank") ? "river" : "lake";
+                int min = c.equals("pool") ? 14 : zoomForArea(f, 4, 4, 14);
+                out.polygon("water").setAttr("c", c).setZoomRange(min, 14).setMinPixelSize(2)
+                  .setPixelToleranceBelowZoom(13, 0.25).setBufferPixels(4);
+                if (name != null && !c.equals("pool")) {
+                  out.pointOnSurface("label").setAttr("c", "water").setAttr("name", name)
+                    .setZoomRange(Math.max(min + 2, 9), 14).setPointLabelGridSizeAndLimit(13, 64, 2).setBufferPixels(32);
+                }
+                return;
+              }
+
+              // Parking lots (before buildings: a parking garage is also a building)
+              if (f.hasTag("amenity", "parking") && !f.hasTag("parking", "underground")) {
+                boolean garage = f.hasTag("parking", "multi-storey", "rooftop", "garage") || f.hasTag("building");
+                var p = out.polygon("parking").setAttr("c", garage ? "garage" : "lot").setZoomRange(13, 14).setMinPixelSize(2)
+                  .setBufferPixels(4);
+                if (isPrivate(f)) p.setAttrWithMinzoom("private", 1, 14);
+                poi(f, out, name, 1);
+                if (!f.hasTag("building")) return;
+              }
+
+              // Buildings
+              if (f.hasTag("building") && !f.hasTag("building", "no") && !f.hasTag("location", "underground")) {
+                String b = f.getString("building");
+                var bld = out.polygon("building").setZoomRange(13, 14).setMinPixelSizeBelowZoom(13, 3).setMinPixelSize(1)
+                  .setPixelTolerance(0.25).setBufferPixels(2);
+                if (b.equals("roof") || b.equals("carport")) bld.setAttr("c", "roof");
+                String house = f.getString("addr:housenumber");
+                if (house != null && !house.isBlank()) {
+                  out.pointOnSurface("addr").setAttr("n", house.strip()).setZoomRange(14, 14).setBufferPixels(8);
+                }
+                if (name != null) {
+                  int min = zoomForArea(f, 40, 14, 14);
+                  out.pointOnSurface("label").setAttr("c", "building").setAttr("name", name).setZoomRange(min, 14).setBufferPixels(32);
+                }
+                poi(f, out, name, 1);
+                return;
+              }
+
+              // Named complexes: apartment complexes, malls, campuses, business parks
+              if (name != null && (f.hasTag("landuse", "residential", "retail", "commercial", "industrial")
+                || f.hasTag("amenity", "university", "college", "school", "hospital") || f.hasTag("shop", "mall")
+                || f.hasTag("place", "neighbourhood") || f.hasTag("residential"))) {
+                int min = zoomForArea(f, 60, 12, 14);
+                out.pointOnSurface("label").setAttr("c", "complex").setAttr("name", name).setZoomRange(min, 14)
+                  .setPointLabelGridSizeAndLimit(13, 64, 3).setBufferPixels(32);
+              }
+
+              // Land
+              String c = landClass(f);
+              if (c != null) {
+                int min = switch (c) {
+                  case "park", "wood", "farm", "wetland", "sand", "grass", "residential" -> zoomForArea(f, 8, 6, 14);
+                  case "airport" -> zoomForArea(f, 4, 8, 14);
+                  default -> zoomForArea(f, 6, 10, 14);
+                };
+                out.polygon("land").setAttr("c", c).setZoomRange(min, 14).setMinPixelSize(3)
+                  .setPixelToleranceBelowZoom(13, 0.4).setBufferPixels(4);
+                if (name != null && (c.equals("park") || c.equals("airport") || c.equals("cemetery") || c.equals("school")
+                  || c.equals("hospital") || c.equals("sport"))) {
+                  out.pointOnSurface("label").setAttr("c", c).setAttr("name", name)
+                    .setZoomRange(Math.max(min + 2, 12), 14).setPointLabelGridSizeAndLimit(13, 64, 2).setBufferPixels(32);
+                }
+                if (!f.hasTag("amenity", "hospital", "university", "college", "school")) return;
+              }
+
+              poi(f, out, name, 1);
+            }
+
+            private static String landClass(SourceFeature f) {
+              if (f.hasTag("leisure", "park", "garden", "nature_reserve", "dog_park", "playground", "recreation_ground")
+                || f.hasTag("boundary", "national_park") || f.hasTag("landuse", "village_green", "recreation_ground")) return "park";
+              if (f.hasTag("leisure", "golf_course")) return "park";
+              if (f.hasTag("landuse", "forest") || f.hasTag("natural", "wood")) return "wood";
+              if (f.hasTag("landuse", "grass", "meadow") || f.hasTag("natural", "grassland", "scrub", "heath")) return "grass";
+              if (f.hasTag("landuse", "farmland", "orchard", "vineyard", "farmyard", "allotments", "greenhouse_horticulture")) return "farm";
+              if (f.hasTag("natural", "beach", "sand", "dune")) return "sand";
+              if (f.hasTag("natural", "bare_rock", "scree", "glacier")) return "rock";
+              if (f.hasTag("natural", "wetland")) return "wetland";
+              if (f.hasTag("landuse", "cemetery") || f.hasTag("amenity", "grave_yard")) return "cemetery";
+              if (f.hasTag("amenity", "hospital")) return "hospital";
+              if (f.hasTag("amenity", "school", "university", "college", "kindergarten")) return "school";
+              if (f.hasTag("leisure", "pitch", "stadium", "track", "sports_centre")) return "sport";
+              if (f.hasTag("aeroway", "aerodrome")) return "airport";
+              if (f.hasTag("aeroway", "apron", "runway", "taxiway")) return "apron";
+              if (f.hasTag("landuse", "industrial", "railway", "port", "quarry", "construction", "brownfield")) return "industrial";
+              if (f.hasTag("landuse", "commercial", "retail")) return "commercial";
+              if (f.hasTag("landuse", "residential")) return "residential";
+              if (f.hasTag("highway", "pedestrian") || f.hasTag("place", "square") || f.hasTag("man_made", "pier")) return "pedestrian";
+              return null;
+            }
+
+            // ---------- lines ----------
+
+            private void lines(SourceFeature f, FeatureCollector out) {
+              String name = name(f);
+
+              // Borders: country (2) and state (4) lines, from the relations they're in.
+              var borders = f.relationInfo(Border.class);
+              if (!borders.isEmpty() && !f.hasTag("maritime", "yes") && !f.hasTag("natural", "coastline")) {
+                int level = 99;
+                for (var b : borders) level = Math.min(level, b.relation().level());
+                out.line("border").setAttr("lvl", level).setZoomRange(level == 2 ? 0 : 3, 14)
+                  .setMinPixelSize(0).setPixelToleranceBelowZoom(13, 0.4).setBufferPixels(4);
+              }
+
+              // Rivers and streams
+              if (f.hasTag("waterway", "river", "canal", "stream", "ditch", "drain") && !f.hasTag("tunnel", "culvert")) {
+                String w = f.getString("waterway");
+                String c = w.equals("river") ? "river" : w.equals("canal") ? "canal" : "stream";
+                int min = c.equals("river") ? 9 : c.equals("canal") ? 11 : 13;
+                out.line("waterway").setAttr("c", c).setAttrWithMinzoom("name", name, 13).setZoomRange(min, 14)
+                  .setMinPixelSize(0).setPixelToleranceBelowZoom(13, 0.3).setBufferPixels(4);
+                return;
+              }
+
+              // Ferries
+              if (f.hasTag("route", "ferry")) {
+                out.line("road").setAttr("c", "ferry").setAttrWithMinzoom("name", name, 12).setZoomRange(8, 14)
+                  .setMinPixelSize(0).setBufferPixels(4);
+                return;
+              }
+
+              // Railways
+              if (f.hasTag("railway", "rail", "light_rail", "subway", "tram", "narrow_gauge", "monorail")
+                && !f.hasTag("service", "yard", "siding", "spur") && !f.hasTag("railway", "subway") || f.hasTag("railway", "subway") && f.hasTag("tunnel", "no")) {
+                boolean main = f.hasTag("railway", "rail") && !f.hasTag("usage", "industrial", "military", "tourism");
+                var r = out.line("road").setAttr("c", f.hasTag("railway", "tram") ? "tram" : "rail")
+                  .setZoomRange(main ? 9 : 12, 14).setMinPixelSize(0).setPixelToleranceBelowZoom(13, 0.3).setBufferPixels(4);
+                brunnel(f, r, 13);
+                return;
+              }
+
+              if (f.hasTag("aeroway", "runway", "taxiway")) {
+                out.line("road").setAttr("c", f.hasTag("aeroway", "runway") ? "runway" : "taxiway")
+                  .setZoomRange(f.hasTag("aeroway", "runway") ? 10 : 13, 14).setMinPixelSize(0).setBufferPixels(4);
+                return;
+              }
+
+              // Roads
+              if (!f.hasTag("highway")) return;
+              if (f.hasTag("area", "yes") || f.hasTag("highway", "proposed", "construction", "abandoned", "platform", "raceway", "bus_stop", "elevator")) return;
+              String h = f.getString("highway");
+              boolean link = h.endsWith("_link");
+              String base = link ? h.substring(0, h.length() - 5) : h;
+              String c;
+              int min;
+              switch (base) {
+                case "motorway" -> { c = "motorway"; min = 5; }
+                case "trunk" -> { c = "trunk"; min = 6; }
+                case "primary" -> { c = "primary"; min = 8; }
+                case "secondary" -> { c = "secondary"; min = 9; }
+                case "tertiary" -> { c = "tertiary"; min = 11; }
+                case "service" -> { c = "service"; min = 13; }
+                default -> {
+                  if (ROADS_MINOR.contains(base)) { c = "minor"; min = base.equals("track") ? 13 : 12; }
+                  else if (ROADS_PATH.contains(base)) { c = "path"; min = 14; }
+                  else return;
+                }
+              }
+              if (link) min = Math.max(min, 11);
+              if (c.equals("service") && f.hasTag("service", "parking_aisle", "driveway", "drive-through")) min = 14;
+
+              var road = out.line("road").setAttr("c", c).setZoomRange(min, 14).setMinPixelSize(0)
+                .setPixelToleranceBelowZoom(13, 0.3).setBufferPixels(8);
+              if (link) road.setAttr("link", 1);
+              if (base.equals("track")) road.setAttrWithMinzoom("svc", "track", 13);
+              if (c.equals("service") && f.hasTag("service")) {
+                String s = f.getString("service");
+                if (s.equals("parking_aisle") || s.equals("driveway") || s.equals("alley") || s.equals("drive-through")) road.setAttr("svc", s);
+              }
+              if (base.equals("steps")) road.setAttr("svc", "steps");
+              if (base.equals("pedestrian") || base.equals("living_street")) road.setAttrWithMinzoom("svc", "pedestrian", 13);
+
+              // Names when they can show; numbers for bigger roads.
+              int nameZoom = switch (c) {
+                case "motorway", "trunk", "primary" -> 10;
+                case "secondary", "tertiary" -> 12;
+                case "minor" -> 13;
+                default -> 14;
+              };
+              road.setAttrWithMinzoom("name", name, nameZoom);
+              String ref = f.getString("ref");
+              if (ref != null && !ref.isBlank() && (c.equals("motorway") || c.equals("trunk") || c.equals("primary") || c.equals("secondary"))) {
+                String first = ref.split(";")[0].strip();
+                if (first.length() <= 12) {
+                  road.setAttrWithMinzoom("ref", first, 7);
+                  // Which sign to draw the number on: Interstate, US highway, or plain.
+                  if (first.matches("(?i)I[ -]?\\d.*")) road.setAttrWithMinzoom("net", "i", 7);
+                  else if (first.matches("(?i)US[ -]?\\d.*")) road.setAttrWithMinzoom("net", "us", 7);
+                }
+              }
+
+              String oneway = f.getString("oneway", "");
+              if (oneway.equals("yes") || oneway.equals("1") || oneway.equals("true")) road.setAttrWithMinzoom("oneway", 1, 14);
+              else if (oneway.equals("-1")) road.setAttrWithMinzoom("oneway", -1, 14);
+              if (isPrivate(f)) road.setAttrWithMinzoom("private", 1, 14);
+              brunnel(f, road, 12);
+
+              // Draw order: tunnels under, bridges over, bigger roads over smaller.
+              int layer = 0;
+              try { layer = Integer.parseInt(f.getString("layer", "0")); } catch (NumberFormatException ignored) {}
+              int rank = switch (c) {
+                case "motorway" -> 9; case "trunk" -> 8; case "primary" -> 7; case "secondary" -> 6; case "tertiary" -> 5;
+                case "minor" -> 4; case "service" -> 3; default -> 2;
+              };
+              road.setSortKey(Math.max(-5, Math.min(5, layer)) * 20 + rank + (link ? -1 : 0));
+            }
+
+            private static void brunnel(SourceFeature f, FeatureCollector.Feature road, int min) {
+              if (f.hasTag("bridge") && !f.hasTag("bridge", "no")) road.setAttrWithMinzoom("br", "bridge", min);
+              else if (f.hasTag("tunnel") && !f.hasTag("tunnel", "no") || f.hasTag("covered", "yes")) road.setAttrWithMinzoom("br", "tunnel", min);
+            }
+
+            // ---------- after each tile is cut: join pieces that look the same ----------
+
+            @Override
+            public List<VectorTile.Feature> postProcessLayerFeatures(String layer, int zoom, List<VectorTile.Feature> items)
+              throws GeometryException {
+              return noIds(merge(layer, zoom, items));
+            }
+
+            /** FindMap never looks features up by number: leave the numbers out (about 5 bytes each). */
+            private static List<VectorTile.Feature> noIds(List<VectorTile.Feature> items) {
+              List<VectorTile.Feature> out = new ArrayList<>(items.size());
+              for (var f : items) out.add(f.id() == 0 ? f : f.copyWithIdAndGeometry(0, f.geometry()));
+              return out;
+            }
+
+            private static List<VectorTile.Feature> merge(String layer, int zoom, List<VectorTile.Feature> items)
+              throws GeometryException {
+              switch (layer) {
+                case "road", "waterway", "border" -> {
+                  // Same look, same name: one line instead of dozens of pieces.
+                  return FeatureMerge.mergeLineStrings(items, zoom >= 14 ? 0 : 0.5, zoom >= 14 ? 0.0625 : 0.2, 8);
+                }
+                case "land", "parking" -> {
+                  if (zoom >= 14) return FeatureMerge.mergeNearbyPolygons(items, 0, 0, 0, 0, STATS, GeometryPipeline.simplifyDP(0.1));
+                  // Nearby woods, fields and towns melt into one shape.
+                  return FeatureMerge.mergeNearbyPolygons(items, 4, 4, 0.5, 0.5);
+                }
+                case "earth", "water" -> {
+                  return zoom >= 14 ? FeatureMerge.mergeNearbyPolygons(items, 0, 0, 0, 0, STATS, GeometryPipeline.simplifyDP(0.1))
+                    : FeatureMerge.mergeNearbyPolygons(items, 2, 2, 0.25, 0.25);
+                }
+                case "building" -> {
+                  // Houses that touch (row houses) are drawn as one block; far out,
+                  // nearby blocks melt together too.
+                  // (Joining leaves the corners where walls met: smooth those away.)
+                  return zoom >= 14 ? FeatureMerge.mergeNearbyPolygons(items, 0, 0, 0, 0, STATS, GeometryPipeline.simplifyDP(0.15))
+                    : FeatureMerge.mergeNearbyPolygons(items, 4, 4, 0.5, 0.5);
+                }
+                case "addr" -> {
+                  return items;
+                }
+                default -> {
+                  return items;
+                }
+              }
+            }
+
+            @Override
+            public String name() {
+              return "FindMap";
+            }
+
+            @Override
+            public String description() {
+              return "FindMap's own map tiles, made from OpenStreetMap";
+            }
+
+            @Override
+            public String version() {
+              return "1";
+            }
+
+            @Override
+            public String attribution() {
+              return "© OpenStreetMap contributors";
+            }
+
+            // ---------- run ----------
+
+            /**
+             * java -cp planetiler.jar:findmap-tiles.jar com.findmap.tiles.FindMapTiles \
+             *   --osm-path=region.osm.pbf [--land=land-polygons-split-3857/land_polygons.shp] \
+             *   [--polygon=region.poly] --output=XX-fm.pmtiles
+             *
+             * Zoom 8 to 14: farther out, the world overview (WorldOverview) is drawn.
+             */
+            public static void main(String[] args) throws Exception {
+              Arguments a = Arguments.fromArgsOrConfigFile(args).orElse(Arguments.of("minzoom", "8", "maxzoom", "14"));
+              String osm = a.getString("osm_path", "the region's OpenStreetMap file", "data/region.osm.pbf");
+              String ocean = a.getString("land", "land polygons (shapefile or GeoPackage), optional", "");
+              String output = a.getString("output", "output file", "data/out.pmtiles");
+              var p = Planetiler.create(a)
+                .setProfile(new FindMapTiles())
+                .addOsmSource("osm", Path.of(osm));
+              if (!ocean.isBlank() && Files.exists(Path.of(ocean))) {
+                if (ocean.endsWith(".gpkg")) p.addGeoPackageSource("earth", Path.of(ocean), null);
+                else p.addShapefileSource("earth", Path.of(ocean));
+              }
+              p.overwriteOutput(Path.of(output)).run();
+            }
+          }
+          JAVA
           cat > retry.sh <<'SH'
           # retry CMD…: runs a gh command again when GitHub says its request
           # limit is reached (1,000 an hour for this repo's jobs), waiting longer
@@ -2499,6 +3189,92 @@ jobs:
           echo "Downloaded from $got"
           echo "$STATE: $(( $(stat -c %s data/state.osm.pbf) / 1048576 )) MB of OpenStreetMap data"
           echo "BUILD=$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+
+      # FindMap's own map: tiles made straight from the same OpenStreetMap
+      # download (FindMapTiles.java, run by Planetiler), zoom 8 to 14, with
+      # only what FindMap's own design draws. Land areas come from
+      # OpenStreetMap's coastline (osmdata.openstreetmap.de), kept between
+      # jobs for a month.
+      - name: Month (for the land areas)
+        if: env.MAKE_OWN == 'true'
+        run: echo "MONTH=$(date -u +%Y%m)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        if: env.MAKE_OWN == 'true'
+        with:
+          path: land
+          key: land-polygons-${{ env.MONTH }}
+
+      - uses: actions/setup-java@v5
+        if: env.MAKE_OWN == 'true'
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Build ${{ matrix.state }} FindMap map
+        if: env.MAKE_OWN == 'true'
+        run: |
+          if [ ! -f land/land-polygons-split-3857/land_polygons.shp ]; then
+            mkdir -p land
+            curl -fSL --retry 5 --retry-all-errors --retry-delay 30 -o land/land.zip \
+              https://osmdata.openstreetmap.de/download/land-polygons-split-3857.zip
+            (cd land && unzip -q land.zip && rm land.zip)
+          fi
+          curl -fsSL --retry 5 --retry-all-errors -o planetiler.jar "$PLANETILER"
+          mkdir -p fmbuild
+          javac -nowarn -sourcepath fmtiles -cp planetiler.jar -d fmbuild fmtiles/com/findmap/tiles/FindMapTiles.java
+          jar cf findmap-tiles.jar -C fmbuild .
+          # Only tiles that touch the region's own outline.
+          python3 -I - "regions-$AREA.geojson" "$STATE" region.poly <<'PY'
+          import json, sys
+          src, code, out = sys.argv[1:4]
+          feature = next(f for f in json.load(open(src))["features"] if f["properties"]["code"] == code)
+          geom = feature["geometry"]
+          polys = [geom["coordinates"]] if geom["type"] == "Polygon" else geom["coordinates"]
+          with open(out, "w") as f:
+              f.write(code + "\n")
+              n = 0
+              for poly in polys:
+                  for i, ring in enumerate(poly):
+                      n += 1
+                      f.write(("!" if i else "") + str(n) + "\n")
+                      for x, y in ring:
+                          f.write(f"   {x:.7f}   {y:.7f}\n")
+                      f.write("END\n")
+              f.write("END\n")
+          PY
+          mem=$(awk '/MemTotal/ {print int($2 / 1024 * 0.7)}' /proc/meminfo)
+          java -Xmx${mem}m --enable-native-access=ALL-UNNAMED -cp planetiler.jar:findmap-tiles.jar \
+            com.findmap.tiles.FindMapTiles \
+            --osm-path=data/state.osm.pbf --land=land/land-polygons-split-3857/land_polygons.shp \
+            --polygon=region.poly --minzoom=8 --maxzoom=14 \
+            --output="$STATE-fm.pmtiles" --tmpdir=data/planetiler --force
+          rm -rf data/planetiler fmbuild
+          size=$(stat -c %s "$STATE-fm.pmtiles")
+          echo "$STATE FindMap map: $((size / 1048576)) MB"
+          if [ "$size" -ge 2000000000 ]; then
+            echo "::error::$STATE FindMap map is too big for one GitHub file"
+            exit 1
+          fi
+
+      - name: Compare ${{ matrix.state }} with the classic map
+        if: env.MAKE_OWN == 'true'
+        continue-on-error: true
+        run: |
+          old=$(curl -fsSIL "https://github.com/$REPO/releases/download/$TAG/$STATE.pmtiles" | awk 'tolower($1)=="content-length:" {v=$2} END {print v+0}' | tr -d '\r')
+          new=$(stat -c %s "$STATE-fm.pmtiles")
+          if [ "${old:-0}" -gt 0 ]; then
+            echo "$STATE: FindMap map $((new / 1048576)) MB, classic map $((old / 1048576)) MB ($((new * 100 / old))%)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload ${{ matrix.state }} FindMap map
+        if: env.MAKE_OWN == 'true'
+        run: |
+          . ./retry.sh
+          # Label "20261228 v1": build and tile layout version, read by the app.
+          retry gh release upload "$TAG" "$STATE-fm.pmtiles#$BUILD v1" -R "$REPO" --clobber
+          rm -f "$STATE-fm.pmtiles" planetiler.jar findmap-tiles.jar
+          echo "$STATE FindMap map uploaded ($BUILD)"
 
       - name: Build ${{ matrix.state }} directions
         if: env.MAKE_DIRECTIONS == 'true'
@@ -2848,9 +3624,16 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads, search = {}, set(), {}
+                  routing, no_roads, search, own = {}, set(), {}, {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-fm.pmtiles"):
+                          # FindMap's own map. Label "20261228 v1": build, tile layout version.
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          version = int(label[1][1:]) if len(label) > 1 and label[1][1:].isdigit() else 1
+                          own[name[: -len("-fm.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": version}
+                          continue
                       if name.endswith("-routing.none"):
                           # No roads in OpenStreetMap there: no directions needed.
                           no_roads.add(name[: -len("-routing.none")])
@@ -2876,7 +3659,7 @@ jobs:
                               }
                   for asset in release.get("assets", []):
                       name = asset["name"]
-                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles"):
+                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles"):
                           continue
                       code = name[: -len(".pmtiles")]
                       region = regions.get(code)
@@ -2898,24 +3681,48 @@ jobs:
                           entry["noRoads"] = True
                       if code in search:
                           entry["search"] = search[code]
+                      if code in own:
+                          entry["own"] = own[code]
+                      entries[code] = entry
+                  # Regions with only FindMap's own map (no classic file made).
+                  for code, info in own.items():
+                      region = regions.get(code)
+                      if code in entries or not region or region.get("release", "maps") != tag:
+                          continue
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": info["bytes"],
+                          "build": info["build"], "maxzoom": 14, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                          "own": info, "noClassic": True,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
               manifest = {
                   "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                  "source": "Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
+                  "source": "FindMap's own map, Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
                   "states": states,
               }
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
+              total = sum((0 if s.get("noClassic") else s["bytes"]) + s.get("own", {}).get("bytes", 0)
+                          + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
               lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
               for group in sorted({s["group"] for s in states}):
                   in_group = [s for s in states if s["group"] == group]
                   with_directions = sum(1 for s in in_group if "routing" in s)
                   with_search = sum(1 for s in in_group if "search" in s)
-                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search")
+                  with_own = sum(1 for s in in_group if "own" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search, "
+                               f"{with_own} with the FindMap map")
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
@@ -2925,6 +3732,15 @@ jobs:
               no_search = sorted(s["code"] for s in states if "search" not in s)
               if no_search and len(no_search) < len(states):
                   lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
+              with_both = [s for s in states if "own" in s and not s.get("noClassic")]
+              if with_both:
+                  old = sum(s["bytes"] for s in with_both)
+                  new = sum(s["own"]["bytes"] for s in with_both)
+                  lines += ["", f"**FindMap maps vs classic** ({len(with_both)} regions with both): "
+                                f"{new / 1e9:.2f} GB vs {old / 1e9:.2f} GB ({100 * new / old:.0f}%)"]
+              no_own = sorted(s["code"] for s in states if "own" not in s)
+              if no_own and len(no_own) < len(states):
+                  lines += ["", f"**No FindMap map yet ({len(no_own)}):** " + ", ".join(no_own[:80]) + (" …" if len(no_own) > 80 else "")]
               if leftovers:
                   lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
