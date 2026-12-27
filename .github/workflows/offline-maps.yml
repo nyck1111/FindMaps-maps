@@ -1,7 +1,8 @@
 # Offline maps for FindMap, one area at a time (the US, or a continent).
 # For each region: an offline map file (cut from the Protomaps daily
-# planet build) and offline directions (Valhalla routing tiles built from
-# the Geofabrik OpenStreetMap download). The US goes on the release
+# planet build), offline directions (Valhalla routing tiles built from
+# the Geofabrik OpenStreetMap download) and a search file (addresses,
+# streets and places from the same download, in SQLite). The US goes on the release
 # "maps", each continent on "maps-<area>"; states.json on "maps" lists
 # everything for the app.
 name: Offline maps
@@ -18,7 +19,7 @@ on:
         options: [us, north-america, central-america, south-america, europe, asia, africa, australia-oceania, russia]
         default: us
       states:
-        description: "ALL, MISSING (only regions without a map or directions yet), or codes like CA,AZ or bayern,malta"
+        description: "ALL, MISSING (only regions missing what \"What to make\" makes), or codes like CA,AZ or bayern,malta"
         default: "ALL"
       maxzoom:
         description: "Most detailed zoom (14 = street level; each level up about doubles the size)"
@@ -26,8 +27,9 @@ on:
       parts:
         description: "What to make"
         type: choice
-        options: [both, maps, directions]
-        default: both
+        # all = map + directions + search; both = map + directions.
+        options: [all, both, maps, directions, search]
+        default: all
       valhalla:
         description: "Valhalla image (must match the version in the app: valhalla-mobile 0.6.6 = 3.9.2)"
         default: "ghcr.io/valhalla/valhalla:3.9.2"
@@ -180,6 +182,33 @@ jobs:
               for country_id in first:
                   visit(country_id, by_id[country_id]["properties"]["name"])
 
+              # Geofabrik also offers combined regions (dach = Germany + Austria +
+              # Switzerland, sea = South-East Asia…) next to their parts. They repeat
+              # regions already chosen, are huge, and their directions can't be
+              # built: leave them out when at least two of their parts are listed.
+              COMBINED = {"dach", "alps", "britain-and-ireland", "great-britain", "sea",
+                          "south-africa-and-lesotho"}
+
+              def inside(inner, outer):
+                  w, s_, e, n = inner
+                  W, S, E, N = outer
+                  if W > E or w > e:
+                      return False
+                  return w >= W - 0.01 and e <= E + 0.01 and s_ >= S - 0.01 and n <= N + 0.01
+
+              combined = set()
+              for region_id, _ in chosen:
+                  if region_id not in COMBINED:
+                      continue
+                  outer = bbox(by_id[region_id]["geometry"])
+                  parts = [other for other, _ in chosen if other != region_id and other not in COMBINED
+                           and inside(bbox(by_id[other]["geometry"]), outer)]
+                  if len(parts) >= 2:
+                      combined.add(region_id)
+              if combined:
+                  print("Combined regions left out (their parts are listed): " + ", ".join(sorted(combined)))
+              chosen = [(region_id, country) for region_id, country in chosen if region_id not in combined]
+
               features = []
               for region_id, country in chosen:
                   source = by_id[region_id]
@@ -240,7 +269,7 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads = {}, set()
+                  routing, no_roads, search = {}, set(), {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
                       if name.endswith("-routing.none"):
@@ -249,6 +278,14 @@ jobs:
                           continue
                       if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                           leftovers.append(name)
+                          continue
+                      if name.endswith("-search.deflate"):
+                          # Label "20261226 412345678": build, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 2 and label[1].isdigit():
+                              search[name[: -len("-search.deflate")]] = {
+                                  "bytes": asset["size"], "dbBytes": int(label[1]), "build": label[0],
+                              }
                           continue
                       if name.endswith("-routing.deflate"):
                           # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
@@ -280,6 +317,8 @@ jobs:
                           entry["routing"] = routing[code]
                       elif code in no_roads:
                           entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
@@ -291,18 +330,22 @@ jobs:
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
               lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
               for group in sorted({s["group"] for s in states}):
                   in_group = [s for s in states if s["group"] == group]
                   with_directions = sum(1 for s in in_group if "routing" in s)
-                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions")
+                  with_search = sum(1 for s in in_group if "search" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search")
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
               no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
               if no_directions:
                   lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
+              no_search = sorted(s["code"] for s in states if "search" not in s)
+              if no_search and len(no_search) < len(states):
+                  lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
               if leftovers:
                   lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
@@ -314,6 +357,357 @@ jobs:
 
           if __name__ == "__main__":
               main(*sys.argv[1:5])
+          PY
+          cat > build_search.py <<'PY'
+          """Builds FindMap's search file for one region from its OpenStreetMap
+          download: addresses, streets and places (businesses, parks, cities…),
+          in SQLite with full-text search, for searching on the iPhone with no
+          Apple Maps.
+
+          usage: build_search.py region.osm.pbf out.sqlite BUILD
+
+          Tables:
+            streets(id, name, city, postcode, lat, lon)       one per street and town
+            streets_fts(terms)                                 docid = streets.id
+            addresses(street, number, lat, lon)                house numbers
+            places(id, name, kind, address, city, lat, lon, rank)
+            places_fts(terms)                                  docid = places.id
+            meta(key, value)
+          lat/lon are degrees × 1,000,000. "terms" are the words to search,
+          written the way search() in the app writes what's typed (terms() below
+          and OwnSearch.terms in the app must stay the same).
+          """
+          import math
+          import re
+          import sqlite3
+          import sys
+          import time
+          import unicodedata
+
+          import osmium
+
+          VERSION = "1"
+
+          # Street words written short, both here and in the app, so "W Main St"
+          # finds "West Main Street".
+          SHORT = {
+              "north": "n", "south": "s", "east": "e", "west": "w",
+              "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+              "street": "st", "avenue": "ave", "av": "ave", "road": "rd", "boulevard": "blvd",
+              "drive": "dr", "lane": "ln", "court": "ct", "place": "pl", "highway": "hwy",
+              "parkway": "pkwy", "circle": "cir", "terrace": "ter", "trail": "trl",
+              "square": "sq", "freeway": "fwy", "expressway": "expy", "alley": "aly",
+              "crossing": "xing", "center": "ctr", "centre": "ctr", "heights": "hts",
+              "junction": "jct", "mount": "mt", "mountain": "mtn", "point": "pt",
+              "plaza": "plz", "route": "rte", "saint": "st", "fort": "ft", "cove": "cv",
+              "creek": "crk", "lake": "lk", "ridge": "rdg", "valley": "vly",
+              "village": "vlg", "station": "sta", "interstate": "i", "suite": "ste",
+          }
+
+
+          def terms(text):
+              """Lowercase, accents off, apostrophes dropped, words only, street
+              words short."""
+              if not text:
+                  return ""
+              text = unicodedata.normalize("NFKD", text.lower())
+              text = "".join(c for c in text if not unicodedata.combining(c))
+              text = text.replace("'", "").replace("\u2019", "").replace("_", " ")
+              words = re.findall(r"\w+", text)
+              return " ".join(SHORT.get(w, w) for w in words)
+
+
+          def e6(value):
+              return int(round(value * 1_000_000))
+
+
+          # Places worth finding, and what to call them.
+          SKIP_AMENITY = {
+              "bench", "waste_basket", "waste_disposal", "bicycle_parking", "parking_space",
+              "parking_entrance", "telephone", "post_box", "clock", "grit_bin", "hunting_stand",
+              "shelter", "recycling", "motorcycle_parking", "loading_dock", "lounger",
+              "watering_place", "letter_box", "vacuum_cleaner", "atm_kiosk",
+          }
+          SKIP_HIGHWAY_STREETS = {
+              "footway", "path", "cycleway", "steps", "bridleway", "corridor", "platform",
+              "proposed", "construction", "elevator", "bus_stop", "abandoned", "razed", "via_ferrata",
+          }
+          SETTLEMENT_RANK = {
+              "city": 1, "town": 2, "village": 3, "suburb": 4, "borough": 4, "quarter": 5,
+              "hamlet": 5, "neighbourhood": 6, "locality": 7, "island": 6, "isolated_dwelling": 8,
+          }
+          CITY_KINDS = {"city", "town", "village"}
+          KIND_KEYS = ["amenity", "shop", "tourism", "leisure", "office", "craft", "healthcare",
+                       "historic", "aeroway", "railway", "public_transport", "man_made", "building", "landuse"]
+
+
+          # Better names, and words people search for them by.
+          KIND_LABEL = {
+              ("amenity", "toilets"): ("Restroom", "bathroom restroom toilet"),
+              ("amenity", "fuel"): ("Gas Station", "gas station fuel"),
+              ("amenity", "charging_station"): ("EV Charging", "ev charging charger"),
+              ("amenity", "fast_food"): ("Fast Food", "fast food restaurant"),
+              ("amenity", "restaurant"): ("Restaurant", "restaurant food"),
+              ("amenity", "cafe"): ("Cafe", "coffee cafe"),
+              ("amenity", "pharmacy"): ("Pharmacy", "pharmacy drugstore"),
+              ("amenity", "car_wash"): ("Car Wash", "car wash"),
+              ("amenity", "vending_machine"): ("Vending Machine", "vending machine"),
+              ("amenity", "ice_cream"): ("Ice Cream", "ice cream"),
+              ("shop", "convenience"): ("Convenience Store", "convenience store"),
+              ("shop", "supermarket"): ("Supermarket", "grocery supermarket"),
+              ("shop", "car_repair"): ("Car Repair", "mechanic car repair auto"),
+              ("shop", "tyres"): ("Tires", "tire tires"),
+              ("amenity", "parking"): ("Parking", "parking"),
+          }
+
+
+          def kind_of(tags):
+              """('Fast Food', extra search words) or None (not a place to list)."""
+              for key in KIND_KEYS:
+                  value = tags.get(key)
+                  if value and (key, value) in KIND_LABEL:
+                      return KIND_LABEL[(key, value)]
+              found = _kind_of(tags)
+              return (found, "") if found else None
+
+
+          def _kind_of(tags):
+              """'Fast Food', 'Supermarket'… or None (not a place to list)."""
+              for key in KIND_KEYS:
+                  value = tags.get(key)
+                  if not value or value == "no":
+                      continue
+                  if key == "amenity" and value in SKIP_AMENITY:
+                      return None
+                  if key == "railway" and value not in ("station", "halt", "tram_stop"):
+                      continue
+                  if key == "public_transport" and value != "station":
+                      continue
+                  if key == "aeroway" and value not in ("aerodrome", "terminal", "heliport"):
+                      continue
+                  if key == "man_made" and value not in ("pier", "lighthouse", "water_tower", "tower"):
+                      continue
+                  if key == "landuse":
+                      if value != "residential":
+                          continue
+                      return "Residential Area"
+                  if key == "building":
+                      return "Apartments" if value == "apartments" else "Building"
+                  if value == "yes":
+                      return key.replace("_", " ").title()
+                  return value.replace("_", " ").replace(";", ", ").title()
+              return None
+
+
+          def centroid(way):
+              lat = lon = 0.0
+              count = 0
+              for node in way.nodes:
+                  if node.location.valid():
+                      lat += node.location.lat
+                      lon += node.location.lon
+                      count += 1
+              if not count:
+                  return None
+              return lat / count, lon / count
+
+
+          def middle(way):
+              nodes = [n for n in way.nodes if n.location.valid()]
+              if not nodes:
+                  return None
+              node = nodes[len(nodes) // 2]
+              return node.location.lat, node.location.lon
+
+
+          class Grid:
+              """Points by ~5 km cell, for "nearest" lookups."""
+
+              def __init__(self, cell=0.05):
+                  self.cell = cell
+                  self.cells = {}
+
+              def key(self, lat, lon):
+                  return int(math.floor(lat / self.cell)), int(math.floor(lon / self.cell))
+
+              def add(self, lat, lon, value):
+                  self.cells.setdefault(self.key(lat, lon), []).append((lat, lon, value))
+
+              def nearest(self, lat, lon, reach=2, test=None):
+                  ky, kx = self.key(lat, lon)
+                  best, best_d = None, None
+                  scale = math.cos(math.radians(lat))
+                  for dy in range(-reach, reach + 1):
+                      for dx in range(-reach, reach + 1):
+                          for plat, plon, value in self.cells.get((ky + dy, kx + dx), ()):
+                              if test and not test(value):
+                                  continue
+                              d = (plat - lat) ** 2 + ((plon - lon) * scale) ** 2
+                              if best_d is None or d < best_d:
+                                  best, best_d = value, d
+                  return best, (math.sqrt(best_d) * 111_000 if best_d is not None else None)
+
+
+          def main(pbf, out, build):
+              started = time.time()
+
+              # 1. Towns and cities, for addresses and streets without addr:city.
+              towns = Grid(0.1)
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE).with_filter(osmium.filter.KeyFilter("place")):
+                  place = obj.tags.get("place")
+                  name = obj.tags.get("name")
+                  if name and place in CITY_KINDS and obj.location.valid():
+                      towns.add(obj.location.lat, obj.location.lon, name)
+              print(f"towns: {sum(len(v) for v in towns.cells.values())}", flush=True)
+
+              def town_near(lat, lon):
+                  name, meters = towns.nearest(lat, lon, reach=2)
+                  return name if meters is not None and meters < 20_000 else ""
+
+              db = sqlite3.connect(out)
+              db.executescript("""
+                  PRAGMA journal_mode = OFF;
+                  PRAGMA synchronous = OFF;
+                  CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+                  CREATE TABLE streets(id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, postcode TEXT,
+                                       lat INTEGER NOT NULL, lon INTEGER NOT NULL);
+                  CREATE TABLE addresses(street INTEGER NOT NULL, number TEXT NOT NULL,
+                                         lat INTEGER NOT NULL, lon INTEGER NOT NULL,
+                                         PRIMARY KEY(street, number)) WITHOUT ROWID;
+                  CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, address TEXT,
+                                      city TEXT, lat INTEGER NOT NULL, lon INTEGER NOT NULL, rank INTEGER NOT NULL);
+              """)
+
+              # Streets: one row per street name and town; every piece of street
+              # in a ~5 km grid, so an address finds its street nearby.
+              streets = {}          # (terms, city terms) -> id
+              street_rows = []
+              street_grid = Grid(0.05)
+              street_post = {}      # id -> postcode
+
+              def street_id(name, city, lat, lon, postcode=None):
+                  key = (terms(name), terms(city))
+                  sid = streets.get(key)
+                  if sid is None:
+                      sid = len(street_rows) + 1
+                      streets[key] = sid
+                      street_rows.append([sid, name, city, postcode, e6(lat), e6(lon)])
+                  elif postcode and not street_rows[sid - 1][3]:
+                      street_rows[sid - 1][3] = postcode
+                  return sid
+
+              addresses = {}        # (street, number) -> (lat, lon)
+              places = []
+              pending_addresses = []  # (name terms, name, number, lat, lon, city, postcode)
+
+              wanted = osmium.filter.KeyFilter("addr:housenumber", "name", "brand", "highway", "place")
+              count = 0
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY).with_locations().with_filter(wanted):
+                  count += 1
+                  if count % 2_000_000 == 0:
+                      print(f"  {count:,} objects, {len(street_rows):,} streets, {len(pending_addresses):,} addresses, {len(places):,} places", flush=True)
+                  tags = obj.tags
+                  if obj.is_node():
+                      if not obj.location.valid():
+                          continue
+                      point = (obj.location.lat, obj.location.lon)
+                  else:
+                      point = None
+
+                  highway = tags.get("highway")
+                  name = tags.get("name") or ""
+                  if obj.is_way() and highway and name and highway not in SKIP_HIGHWAY_STREETS:
+                      mid = middle(obj)
+                      if mid:
+                          city = town_near(*mid)
+                          sid = street_id(name, city, *mid)
+                          street_grid.add(mid[0], mid[1], (terms(name), sid))
+                      continue
+
+                  number = tags.get("addr:housenumber")
+                  street = tags.get("addr:street") or tags.get("addr:place")
+                  if point is None and (number or name or tags.get("place")):
+                      if obj.is_way() and obj.is_closed():
+                          point = centroid(obj)
+                      elif obj.is_way():
+                          point = middle(obj)
+                  if point is None:
+                      continue
+
+                  city = tags.get("addr:city") or ""
+                  postcode = tags.get("addr:postcode")
+                  if number and street:
+                      pending_addresses.append((terms(street), street, number.strip(), point[0], point[1], city, postcode))
+
+                  place = tags.get("place")
+                  if name and place in SETTLEMENT_RANK:
+                      places.append((name, place.replace("_", " ").title(), "", "", point[0], point[1], SETTLEMENT_RANK[place], ""))
+                      continue
+                  if not (name or tags.get("brand")):
+                      continue
+                  found = kind_of(tags)
+                  if not found:
+                      continue
+                  kind, words = found
+                  shown = name or tags.get("brand")
+                  address = f"{number} {street}" if number and street else ""
+                  extra = " ".join(filter(None, [tags.get("brand"), tags.get("cuisine", "").replace(";", " "), words]))
+                  places.append((shown, kind, address, city, point[0], point[1], 10, extra))
+
+              print(f"read {count:,} objects in {time.time() - started:.0f} s", flush=True)
+
+              # Addresses onto streets: the same street name within ~10 km, or a new
+              # street row (an address street with no road drawn).
+              for name_terms, name, number, lat, lon, city, postcode in pending_addresses:
+                  found, meters = street_grid.nearest(lat, lon, reach=2, test=lambda v: v[0] == name_terms)
+                  if found and meters is not None and meters < 10_000:
+                      sid = found[1]
+                      if postcode and not street_rows[sid - 1][3]:
+                          street_rows[sid - 1][3] = postcode
+                  else:
+                      sid = street_id(name, city or town_near(lat, lon), lat, lon, postcode)
+                      street_grid.add(lat, lon, (name_terms, sid))
+                  addresses.setdefault((sid, number), (e6(lat), e6(lon)))
+              del pending_addresses
+
+              db.executemany("INSERT INTO streets VALUES (?,?,?,?,?,?)", street_rows)
+              db.executemany("INSERT INTO addresses VALUES (?,?,?,?)",
+                             ((sid, number, lat, lon) for (sid, number), (lat, lon) in addresses.items()))
+
+              # Places: their town when they don't say.
+              place_rows = []
+              for index, (name, kind, address, city, lat, lon, rank, extra) in enumerate(places, start=1):
+                  if not city and rank >= 10:
+                      city = town_near(lat, lon)
+                  place_rows.append((index, name, kind, address, city, e6(lat), e6(lon), rank, extra))
+              db.executemany("INSERT INTO places VALUES (?,?,?,?,?,?,?,?)", (row[:8] for row in place_rows))
+
+              # Full-text search (prefix indexes for typing).
+              db.executescript("""
+                  CREATE VIRTUAL TABLE streets_fts USING fts4(terms, tokenize=unicode61 "remove_diacritics=2", prefix="1,2,3");
+                  CREATE VIRTUAL TABLE places_fts USING fts4(terms, tokenize=unicode61 "remove_diacritics=2", prefix="1,2,3");
+              """)
+              db.executemany("INSERT INTO streets_fts(docid, terms) VALUES (?, ?)",
+                             ((sid, " ".join(filter(None, [terms(name), terms(city), terms(postcode)])))
+                              for sid, name, city, postcode, _, _ in street_rows))
+              db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
+                             ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
+                              for pid, name, kind, address, city, _, _, _, extra in place_rows))
+              db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
+              db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
+              db.executemany("INSERT INTO meta VALUES (?, ?)", [
+                  ("version", VERSION), ("build", build),
+                  ("streets", str(len(street_rows))), ("addresses", str(len(addresses))), ("places", str(len(place_rows))),
+              ])
+              db.commit()
+              db.execute("VACUUM")
+              db.close()
+              print(f"{len(street_rows):,} streets, {len(addresses):,} addresses, {len(place_rows):,} places "
+                    f"in {time.time() - started:.0f} s", flush=True)
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
           PY
           cat > retry.sh <<'SH'
           # retry CMD…: runs a gh command again when GitHub says its request
@@ -412,6 +806,7 @@ jobs:
         env:
           AREA: ${{ steps.area.outputs.area }}
           WANT: ${{ inputs.states || 'ALL' }}
+          PARTS: ${{ inputs.parts || 'all' }}
         run: |
           if [ "$(echo "$WANT" | tr 'a-z' 'A-Z')" = "ALL" ]; then
             states=$(jq -c '[.features[].properties.code]' "regions-$AREA.geojson")
@@ -420,8 +815,13 @@ jobs:
             # in the app's list yet (after a run where some failed).
             . ./retry.sh
             retry gh release download "$LIST_TAG" -R "$REPO" -p states.json -O current.json --clobber || echo '{"states":[]}' > current.json
+            case "${PARTS:-all}" in
+              search) done_filter='select(.search != null)' ;;
+              all) done_filter='select((.routing != null or .noRoads == true) and .search != null)' ;;
+              *) done_filter='select(.routing != null or .noRoads == true)' ;;
+            esac
             states=$(jq -c --slurpfile have current.json \
-              '[.features[].properties.code] - [$have[0].states[] | select(.routing != null or .noRoads == true) | .code]' \
+              "[.features[].properties.code] - [\$have[0].states[] | $done_filter | .code]" \
               "regions-$AREA.geojson")
           elif [ "$AREA" = us ]; then
             states=$(echo "$WANT" | tr 'a-z' 'A-Z' | tr -d ' ' | jq -Rc 'split(",") | map(select(length > 0))')
@@ -430,7 +830,7 @@ jobs:
           fi
           count=$(echo "$states" | jq length)
           if [ "$count" -eq 0 ]; then
-            echo "::error::Nothing to do: every region in $AREA already has a map and directions"
+            echo "::error::Nothing to do: every region in $AREA already has what was asked for"
             exit 1
           fi
           if [ "$count" -gt 256 ]; then
@@ -442,7 +842,7 @@ jobs:
 
   cut:
     needs: setup
-    if: (inputs.parts || 'both') != 'directions'
+    if: contains(fromJson('["all","both","maps"]'), inputs.parts || 'all')
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
@@ -581,6 +981,33 @@ jobs:
               for country_id in first:
                   visit(country_id, by_id[country_id]["properties"]["name"])
 
+              # Geofabrik also offers combined regions (dach = Germany + Austria +
+              # Switzerland, sea = South-East Asia…) next to their parts. They repeat
+              # regions already chosen, are huge, and their directions can't be
+              # built: leave them out when at least two of their parts are listed.
+              COMBINED = {"dach", "alps", "britain-and-ireland", "great-britain", "sea",
+                          "south-africa-and-lesotho"}
+
+              def inside(inner, outer):
+                  w, s_, e, n = inner
+                  W, S, E, N = outer
+                  if W > E or w > e:
+                      return False
+                  return w >= W - 0.01 and e <= E + 0.01 and s_ >= S - 0.01 and n <= N + 0.01
+
+              combined = set()
+              for region_id, _ in chosen:
+                  if region_id not in COMBINED:
+                      continue
+                  outer = bbox(by_id[region_id]["geometry"])
+                  parts = [other for other, _ in chosen if other != region_id and other not in COMBINED
+                           and inside(bbox(by_id[other]["geometry"]), outer)]
+                  if len(parts) >= 2:
+                      combined.add(region_id)
+              if combined:
+                  print("Combined regions left out (their parts are listed): " + ", ".join(sorted(combined)))
+              chosen = [(region_id, country) for region_id, country in chosen if region_id not in combined]
+
               features = []
               for region_id, country in chosen:
                   source = by_id[region_id]
@@ -641,7 +1068,7 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads = {}, set()
+                  routing, no_roads, search = {}, set(), {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
                       if name.endswith("-routing.none"):
@@ -650,6 +1077,14 @@ jobs:
                           continue
                       if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                           leftovers.append(name)
+                          continue
+                      if name.endswith("-search.deflate"):
+                          # Label "20261226 412345678": build, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 2 and label[1].isdigit():
+                              search[name[: -len("-search.deflate")]] = {
+                                  "bytes": asset["size"], "dbBytes": int(label[1]), "build": label[0],
+                              }
                           continue
                       if name.endswith("-routing.deflate"):
                           # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
@@ -681,6 +1116,8 @@ jobs:
                           entry["routing"] = routing[code]
                       elif code in no_roads:
                           entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
@@ -692,18 +1129,22 @@ jobs:
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
               lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
               for group in sorted({s["group"] for s in states}):
                   in_group = [s for s in states if s["group"] == group]
                   with_directions = sum(1 for s in in_group if "routing" in s)
-                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions")
+                  with_search = sum(1 for s in in_group if "search" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search")
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
               no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
               if no_directions:
                   lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
+              no_search = sorted(s["code"] for s in states if "search" not in s)
+              if no_search and len(no_search) < len(states):
+                  lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
               if leftovers:
                   lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
@@ -715,6 +1156,357 @@ jobs:
 
           if __name__ == "__main__":
               main(*sys.argv[1:5])
+          PY
+          cat > build_search.py <<'PY'
+          """Builds FindMap's search file for one region from its OpenStreetMap
+          download: addresses, streets and places (businesses, parks, cities…),
+          in SQLite with full-text search, for searching on the iPhone with no
+          Apple Maps.
+
+          usage: build_search.py region.osm.pbf out.sqlite BUILD
+
+          Tables:
+            streets(id, name, city, postcode, lat, lon)       one per street and town
+            streets_fts(terms)                                 docid = streets.id
+            addresses(street, number, lat, lon)                house numbers
+            places(id, name, kind, address, city, lat, lon, rank)
+            places_fts(terms)                                  docid = places.id
+            meta(key, value)
+          lat/lon are degrees × 1,000,000. "terms" are the words to search,
+          written the way search() in the app writes what's typed (terms() below
+          and OwnSearch.terms in the app must stay the same).
+          """
+          import math
+          import re
+          import sqlite3
+          import sys
+          import time
+          import unicodedata
+
+          import osmium
+
+          VERSION = "1"
+
+          # Street words written short, both here and in the app, so "W Main St"
+          # finds "West Main Street".
+          SHORT = {
+              "north": "n", "south": "s", "east": "e", "west": "w",
+              "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+              "street": "st", "avenue": "ave", "av": "ave", "road": "rd", "boulevard": "blvd",
+              "drive": "dr", "lane": "ln", "court": "ct", "place": "pl", "highway": "hwy",
+              "parkway": "pkwy", "circle": "cir", "terrace": "ter", "trail": "trl",
+              "square": "sq", "freeway": "fwy", "expressway": "expy", "alley": "aly",
+              "crossing": "xing", "center": "ctr", "centre": "ctr", "heights": "hts",
+              "junction": "jct", "mount": "mt", "mountain": "mtn", "point": "pt",
+              "plaza": "plz", "route": "rte", "saint": "st", "fort": "ft", "cove": "cv",
+              "creek": "crk", "lake": "lk", "ridge": "rdg", "valley": "vly",
+              "village": "vlg", "station": "sta", "interstate": "i", "suite": "ste",
+          }
+
+
+          def terms(text):
+              """Lowercase, accents off, apostrophes dropped, words only, street
+              words short."""
+              if not text:
+                  return ""
+              text = unicodedata.normalize("NFKD", text.lower())
+              text = "".join(c for c in text if not unicodedata.combining(c))
+              text = text.replace("'", "").replace("\u2019", "").replace("_", " ")
+              words = re.findall(r"\w+", text)
+              return " ".join(SHORT.get(w, w) for w in words)
+
+
+          def e6(value):
+              return int(round(value * 1_000_000))
+
+
+          # Places worth finding, and what to call them.
+          SKIP_AMENITY = {
+              "bench", "waste_basket", "waste_disposal", "bicycle_parking", "parking_space",
+              "parking_entrance", "telephone", "post_box", "clock", "grit_bin", "hunting_stand",
+              "shelter", "recycling", "motorcycle_parking", "loading_dock", "lounger",
+              "watering_place", "letter_box", "vacuum_cleaner", "atm_kiosk",
+          }
+          SKIP_HIGHWAY_STREETS = {
+              "footway", "path", "cycleway", "steps", "bridleway", "corridor", "platform",
+              "proposed", "construction", "elevator", "bus_stop", "abandoned", "razed", "via_ferrata",
+          }
+          SETTLEMENT_RANK = {
+              "city": 1, "town": 2, "village": 3, "suburb": 4, "borough": 4, "quarter": 5,
+              "hamlet": 5, "neighbourhood": 6, "locality": 7, "island": 6, "isolated_dwelling": 8,
+          }
+          CITY_KINDS = {"city", "town", "village"}
+          KIND_KEYS = ["amenity", "shop", "tourism", "leisure", "office", "craft", "healthcare",
+                       "historic", "aeroway", "railway", "public_transport", "man_made", "building", "landuse"]
+
+
+          # Better names, and words people search for them by.
+          KIND_LABEL = {
+              ("amenity", "toilets"): ("Restroom", "bathroom restroom toilet"),
+              ("amenity", "fuel"): ("Gas Station", "gas station fuel"),
+              ("amenity", "charging_station"): ("EV Charging", "ev charging charger"),
+              ("amenity", "fast_food"): ("Fast Food", "fast food restaurant"),
+              ("amenity", "restaurant"): ("Restaurant", "restaurant food"),
+              ("amenity", "cafe"): ("Cafe", "coffee cafe"),
+              ("amenity", "pharmacy"): ("Pharmacy", "pharmacy drugstore"),
+              ("amenity", "car_wash"): ("Car Wash", "car wash"),
+              ("amenity", "vending_machine"): ("Vending Machine", "vending machine"),
+              ("amenity", "ice_cream"): ("Ice Cream", "ice cream"),
+              ("shop", "convenience"): ("Convenience Store", "convenience store"),
+              ("shop", "supermarket"): ("Supermarket", "grocery supermarket"),
+              ("shop", "car_repair"): ("Car Repair", "mechanic car repair auto"),
+              ("shop", "tyres"): ("Tires", "tire tires"),
+              ("amenity", "parking"): ("Parking", "parking"),
+          }
+
+
+          def kind_of(tags):
+              """('Fast Food', extra search words) or None (not a place to list)."""
+              for key in KIND_KEYS:
+                  value = tags.get(key)
+                  if value and (key, value) in KIND_LABEL:
+                      return KIND_LABEL[(key, value)]
+              found = _kind_of(tags)
+              return (found, "") if found else None
+
+
+          def _kind_of(tags):
+              """'Fast Food', 'Supermarket'… or None (not a place to list)."""
+              for key in KIND_KEYS:
+                  value = tags.get(key)
+                  if not value or value == "no":
+                      continue
+                  if key == "amenity" and value in SKIP_AMENITY:
+                      return None
+                  if key == "railway" and value not in ("station", "halt", "tram_stop"):
+                      continue
+                  if key == "public_transport" and value != "station":
+                      continue
+                  if key == "aeroway" and value not in ("aerodrome", "terminal", "heliport"):
+                      continue
+                  if key == "man_made" and value not in ("pier", "lighthouse", "water_tower", "tower"):
+                      continue
+                  if key == "landuse":
+                      if value != "residential":
+                          continue
+                      return "Residential Area"
+                  if key == "building":
+                      return "Apartments" if value == "apartments" else "Building"
+                  if value == "yes":
+                      return key.replace("_", " ").title()
+                  return value.replace("_", " ").replace(";", ", ").title()
+              return None
+
+
+          def centroid(way):
+              lat = lon = 0.0
+              count = 0
+              for node in way.nodes:
+                  if node.location.valid():
+                      lat += node.location.lat
+                      lon += node.location.lon
+                      count += 1
+              if not count:
+                  return None
+              return lat / count, lon / count
+
+
+          def middle(way):
+              nodes = [n for n in way.nodes if n.location.valid()]
+              if not nodes:
+                  return None
+              node = nodes[len(nodes) // 2]
+              return node.location.lat, node.location.lon
+
+
+          class Grid:
+              """Points by ~5 km cell, for "nearest" lookups."""
+
+              def __init__(self, cell=0.05):
+                  self.cell = cell
+                  self.cells = {}
+
+              def key(self, lat, lon):
+                  return int(math.floor(lat / self.cell)), int(math.floor(lon / self.cell))
+
+              def add(self, lat, lon, value):
+                  self.cells.setdefault(self.key(lat, lon), []).append((lat, lon, value))
+
+              def nearest(self, lat, lon, reach=2, test=None):
+                  ky, kx = self.key(lat, lon)
+                  best, best_d = None, None
+                  scale = math.cos(math.radians(lat))
+                  for dy in range(-reach, reach + 1):
+                      for dx in range(-reach, reach + 1):
+                          for plat, plon, value in self.cells.get((ky + dy, kx + dx), ()):
+                              if test and not test(value):
+                                  continue
+                              d = (plat - lat) ** 2 + ((plon - lon) * scale) ** 2
+                              if best_d is None or d < best_d:
+                                  best, best_d = value, d
+                  return best, (math.sqrt(best_d) * 111_000 if best_d is not None else None)
+
+
+          def main(pbf, out, build):
+              started = time.time()
+
+              # 1. Towns and cities, for addresses and streets without addr:city.
+              towns = Grid(0.1)
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE).with_filter(osmium.filter.KeyFilter("place")):
+                  place = obj.tags.get("place")
+                  name = obj.tags.get("name")
+                  if name and place in CITY_KINDS and obj.location.valid():
+                      towns.add(obj.location.lat, obj.location.lon, name)
+              print(f"towns: {sum(len(v) for v in towns.cells.values())}", flush=True)
+
+              def town_near(lat, lon):
+                  name, meters = towns.nearest(lat, lon, reach=2)
+                  return name if meters is not None and meters < 20_000 else ""
+
+              db = sqlite3.connect(out)
+              db.executescript("""
+                  PRAGMA journal_mode = OFF;
+                  PRAGMA synchronous = OFF;
+                  CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+                  CREATE TABLE streets(id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, postcode TEXT,
+                                       lat INTEGER NOT NULL, lon INTEGER NOT NULL);
+                  CREATE TABLE addresses(street INTEGER NOT NULL, number TEXT NOT NULL,
+                                         lat INTEGER NOT NULL, lon INTEGER NOT NULL,
+                                         PRIMARY KEY(street, number)) WITHOUT ROWID;
+                  CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, address TEXT,
+                                      city TEXT, lat INTEGER NOT NULL, lon INTEGER NOT NULL, rank INTEGER NOT NULL);
+              """)
+
+              # Streets: one row per street name and town; every piece of street
+              # in a ~5 km grid, so an address finds its street nearby.
+              streets = {}          # (terms, city terms) -> id
+              street_rows = []
+              street_grid = Grid(0.05)
+              street_post = {}      # id -> postcode
+
+              def street_id(name, city, lat, lon, postcode=None):
+                  key = (terms(name), terms(city))
+                  sid = streets.get(key)
+                  if sid is None:
+                      sid = len(street_rows) + 1
+                      streets[key] = sid
+                      street_rows.append([sid, name, city, postcode, e6(lat), e6(lon)])
+                  elif postcode and not street_rows[sid - 1][3]:
+                      street_rows[sid - 1][3] = postcode
+                  return sid
+
+              addresses = {}        # (street, number) -> (lat, lon)
+              places = []
+              pending_addresses = []  # (name terms, name, number, lat, lon, city, postcode)
+
+              wanted = osmium.filter.KeyFilter("addr:housenumber", "name", "brand", "highway", "place")
+              count = 0
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY).with_locations().with_filter(wanted):
+                  count += 1
+                  if count % 2_000_000 == 0:
+                      print(f"  {count:,} objects, {len(street_rows):,} streets, {len(pending_addresses):,} addresses, {len(places):,} places", flush=True)
+                  tags = obj.tags
+                  if obj.is_node():
+                      if not obj.location.valid():
+                          continue
+                      point = (obj.location.lat, obj.location.lon)
+                  else:
+                      point = None
+
+                  highway = tags.get("highway")
+                  name = tags.get("name") or ""
+                  if obj.is_way() and highway and name and highway not in SKIP_HIGHWAY_STREETS:
+                      mid = middle(obj)
+                      if mid:
+                          city = town_near(*mid)
+                          sid = street_id(name, city, *mid)
+                          street_grid.add(mid[0], mid[1], (terms(name), sid))
+                      continue
+
+                  number = tags.get("addr:housenumber")
+                  street = tags.get("addr:street") or tags.get("addr:place")
+                  if point is None and (number or name or tags.get("place")):
+                      if obj.is_way() and obj.is_closed():
+                          point = centroid(obj)
+                      elif obj.is_way():
+                          point = middle(obj)
+                  if point is None:
+                      continue
+
+                  city = tags.get("addr:city") or ""
+                  postcode = tags.get("addr:postcode")
+                  if number and street:
+                      pending_addresses.append((terms(street), street, number.strip(), point[0], point[1], city, postcode))
+
+                  place = tags.get("place")
+                  if name and place in SETTLEMENT_RANK:
+                      places.append((name, place.replace("_", " ").title(), "", "", point[0], point[1], SETTLEMENT_RANK[place], ""))
+                      continue
+                  if not (name or tags.get("brand")):
+                      continue
+                  found = kind_of(tags)
+                  if not found:
+                      continue
+                  kind, words = found
+                  shown = name or tags.get("brand")
+                  address = f"{number} {street}" if number and street else ""
+                  extra = " ".join(filter(None, [tags.get("brand"), tags.get("cuisine", "").replace(";", " "), words]))
+                  places.append((shown, kind, address, city, point[0], point[1], 10, extra))
+
+              print(f"read {count:,} objects in {time.time() - started:.0f} s", flush=True)
+
+              # Addresses onto streets: the same street name within ~10 km, or a new
+              # street row (an address street with no road drawn).
+              for name_terms, name, number, lat, lon, city, postcode in pending_addresses:
+                  found, meters = street_grid.nearest(lat, lon, reach=2, test=lambda v: v[0] == name_terms)
+                  if found and meters is not None and meters < 10_000:
+                      sid = found[1]
+                      if postcode and not street_rows[sid - 1][3]:
+                          street_rows[sid - 1][3] = postcode
+                  else:
+                      sid = street_id(name, city or town_near(lat, lon), lat, lon, postcode)
+                      street_grid.add(lat, lon, (name_terms, sid))
+                  addresses.setdefault((sid, number), (e6(lat), e6(lon)))
+              del pending_addresses
+
+              db.executemany("INSERT INTO streets VALUES (?,?,?,?,?,?)", street_rows)
+              db.executemany("INSERT INTO addresses VALUES (?,?,?,?)",
+                             ((sid, number, lat, lon) for (sid, number), (lat, lon) in addresses.items()))
+
+              # Places: their town when they don't say.
+              place_rows = []
+              for index, (name, kind, address, city, lat, lon, rank, extra) in enumerate(places, start=1):
+                  if not city and rank >= 10:
+                      city = town_near(lat, lon)
+                  place_rows.append((index, name, kind, address, city, e6(lat), e6(lon), rank, extra))
+              db.executemany("INSERT INTO places VALUES (?,?,?,?,?,?,?,?)", (row[:8] for row in place_rows))
+
+              # Full-text search (prefix indexes for typing).
+              db.executescript("""
+                  CREATE VIRTUAL TABLE streets_fts USING fts4(terms, tokenize=unicode61 "remove_diacritics=2", prefix="1,2,3");
+                  CREATE VIRTUAL TABLE places_fts USING fts4(terms, tokenize=unicode61 "remove_diacritics=2", prefix="1,2,3");
+              """)
+              db.executemany("INSERT INTO streets_fts(docid, terms) VALUES (?, ?)",
+                             ((sid, " ".join(filter(None, [terms(name), terms(city), terms(postcode)])))
+                              for sid, name, city, postcode, _, _ in street_rows))
+              db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
+                             ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
+                              for pid, name, kind, address, city, _, _, _, extra in place_rows))
+              db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
+              db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
+              db.executemany("INSERT INTO meta VALUES (?, ?)", [
+                  ("version", VERSION), ("build", build),
+                  ("streets", str(len(street_rows))), ("addresses", str(len(addresses))), ("places", str(len(place_rows))),
+              ])
+              db.commit()
+              db.execute("VACUUM")
+              db.close()
+              print(f"{len(street_rows):,} streets, {len(addresses):,} addresses, {len(place_rows):,} places "
+                    f"in {time.time() - started:.0f} s", flush=True)
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
           PY
           cat > retry.sh <<'SH'
           # retry CMD…: runs a gh command again when GitHub says its request
@@ -784,9 +1576,10 @@ jobs:
           retry gh release upload "$TAG" "$STATE.pmtiles#$BUILD z$ZOOM" -R "$REPO" --clobber
           echo "$STATE uploaded ($BUILD, zoom $ZOOM)"
 
+  # Directions and search: both from the region's OpenStreetMap download.
   directions:
     needs: setup
-    if: (inputs.parts || 'both') != 'maps'
+    if: (inputs.parts || 'all') != 'maps'
     runs-on: ubuntu-latest
     timeout-minutes: 330
     strategy:
@@ -801,6 +1594,9 @@ jobs:
       AREA: ${{ needs.setup.outputs.area }}
       TAG: ${{ needs.setup.outputs.release }}
       IMAGE: ${{ inputs.valhalla || 'ghcr.io/valhalla/valhalla:3.9.2' }}
+      # Directions unless only search was asked for; search for all/search.
+      MAKE_DIRECTIONS: ${{ (inputs.parts || 'all') != 'search' }}
+      MAKE_SEARCH: ${{ contains(fromJson('["all","search"]'), inputs.parts || 'all') }}
     steps:
       - uses: actions/checkout@v5
 
@@ -926,6 +1722,33 @@ jobs:
               for country_id in first:
                   visit(country_id, by_id[country_id]["properties"]["name"])
 
+              # Geofabrik also offers combined regions (dach = Germany + Austria +
+              # Switzerland, sea = South-East Asia…) next to their parts. They repeat
+              # regions already chosen, are huge, and their directions can't be
+              # built: leave them out when at least two of their parts are listed.
+              COMBINED = {"dach", "alps", "britain-and-ireland", "great-britain", "sea",
+                          "south-africa-and-lesotho"}
+
+              def inside(inner, outer):
+                  w, s_, e, n = inner
+                  W, S, E, N = outer
+                  if W > E or w > e:
+                      return False
+                  return w >= W - 0.01 and e <= E + 0.01 and s_ >= S - 0.01 and n <= N + 0.01
+
+              combined = set()
+              for region_id, _ in chosen:
+                  if region_id not in COMBINED:
+                      continue
+                  outer = bbox(by_id[region_id]["geometry"])
+                  parts = [other for other, _ in chosen if other != region_id and other not in COMBINED
+                           and inside(bbox(by_id[other]["geometry"]), outer)]
+                  if len(parts) >= 2:
+                      combined.add(region_id)
+              if combined:
+                  print("Combined regions left out (their parts are listed): " + ", ".join(sorted(combined)))
+              chosen = [(region_id, country) for region_id, country in chosen if region_id not in combined]
+
               features = []
               for region_id, country in chosen:
                   source = by_id[region_id]
@@ -986,7 +1809,7 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads = {}, set()
+                  routing, no_roads, search = {}, set(), {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
                       if name.endswith("-routing.none"):
@@ -995,6 +1818,14 @@ jobs:
                           continue
                       if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                           leftovers.append(name)
+                          continue
+                      if name.endswith("-search.deflate"):
+                          # Label "20261226 412345678": build, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 2 and label[1].isdigit():
+                              search[name[: -len("-search.deflate")]] = {
+                                  "bytes": asset["size"], "dbBytes": int(label[1]), "build": label[0],
+                              }
                           continue
                       if name.endswith("-routing.deflate"):
                           # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
@@ -1026,6 +1857,8 @@ jobs:
                           entry["routing"] = routing[code]
                       elif code in no_roads:
                           entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
@@ -1037,18 +1870,22 @@ jobs:
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
               lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
               for group in sorted({s["group"] for s in states}):
                   in_group = [s for s in states if s["group"] == group]
                   with_directions = sum(1 for s in in_group if "routing" in s)
-                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions")
+                  with_search = sum(1 for s in in_group if "search" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search")
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
               no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
               if no_directions:
                   lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
+              no_search = sorted(s["code"] for s in states if "search" not in s)
+              if no_search and len(no_search) < len(states):
+                  lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
               if leftovers:
                   lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
@@ -1060,6 +1897,357 @@ jobs:
 
           if __name__ == "__main__":
               main(*sys.argv[1:5])
+          PY
+          cat > build_search.py <<'PY'
+          """Builds FindMap's search file for one region from its OpenStreetMap
+          download: addresses, streets and places (businesses, parks, cities…),
+          in SQLite with full-text search, for searching on the iPhone with no
+          Apple Maps.
+
+          usage: build_search.py region.osm.pbf out.sqlite BUILD
+
+          Tables:
+            streets(id, name, city, postcode, lat, lon)       one per street and town
+            streets_fts(terms)                                 docid = streets.id
+            addresses(street, number, lat, lon)                house numbers
+            places(id, name, kind, address, city, lat, lon, rank)
+            places_fts(terms)                                  docid = places.id
+            meta(key, value)
+          lat/lon are degrees × 1,000,000. "terms" are the words to search,
+          written the way search() in the app writes what's typed (terms() below
+          and OwnSearch.terms in the app must stay the same).
+          """
+          import math
+          import re
+          import sqlite3
+          import sys
+          import time
+          import unicodedata
+
+          import osmium
+
+          VERSION = "1"
+
+          # Street words written short, both here and in the app, so "W Main St"
+          # finds "West Main Street".
+          SHORT = {
+              "north": "n", "south": "s", "east": "e", "west": "w",
+              "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+              "street": "st", "avenue": "ave", "av": "ave", "road": "rd", "boulevard": "blvd",
+              "drive": "dr", "lane": "ln", "court": "ct", "place": "pl", "highway": "hwy",
+              "parkway": "pkwy", "circle": "cir", "terrace": "ter", "trail": "trl",
+              "square": "sq", "freeway": "fwy", "expressway": "expy", "alley": "aly",
+              "crossing": "xing", "center": "ctr", "centre": "ctr", "heights": "hts",
+              "junction": "jct", "mount": "mt", "mountain": "mtn", "point": "pt",
+              "plaza": "plz", "route": "rte", "saint": "st", "fort": "ft", "cove": "cv",
+              "creek": "crk", "lake": "lk", "ridge": "rdg", "valley": "vly",
+              "village": "vlg", "station": "sta", "interstate": "i", "suite": "ste",
+          }
+
+
+          def terms(text):
+              """Lowercase, accents off, apostrophes dropped, words only, street
+              words short."""
+              if not text:
+                  return ""
+              text = unicodedata.normalize("NFKD", text.lower())
+              text = "".join(c for c in text if not unicodedata.combining(c))
+              text = text.replace("'", "").replace("\u2019", "").replace("_", " ")
+              words = re.findall(r"\w+", text)
+              return " ".join(SHORT.get(w, w) for w in words)
+
+
+          def e6(value):
+              return int(round(value * 1_000_000))
+
+
+          # Places worth finding, and what to call them.
+          SKIP_AMENITY = {
+              "bench", "waste_basket", "waste_disposal", "bicycle_parking", "parking_space",
+              "parking_entrance", "telephone", "post_box", "clock", "grit_bin", "hunting_stand",
+              "shelter", "recycling", "motorcycle_parking", "loading_dock", "lounger",
+              "watering_place", "letter_box", "vacuum_cleaner", "atm_kiosk",
+          }
+          SKIP_HIGHWAY_STREETS = {
+              "footway", "path", "cycleway", "steps", "bridleway", "corridor", "platform",
+              "proposed", "construction", "elevator", "bus_stop", "abandoned", "razed", "via_ferrata",
+          }
+          SETTLEMENT_RANK = {
+              "city": 1, "town": 2, "village": 3, "suburb": 4, "borough": 4, "quarter": 5,
+              "hamlet": 5, "neighbourhood": 6, "locality": 7, "island": 6, "isolated_dwelling": 8,
+          }
+          CITY_KINDS = {"city", "town", "village"}
+          KIND_KEYS = ["amenity", "shop", "tourism", "leisure", "office", "craft", "healthcare",
+                       "historic", "aeroway", "railway", "public_transport", "man_made", "building", "landuse"]
+
+
+          # Better names, and words people search for them by.
+          KIND_LABEL = {
+              ("amenity", "toilets"): ("Restroom", "bathroom restroom toilet"),
+              ("amenity", "fuel"): ("Gas Station", "gas station fuel"),
+              ("amenity", "charging_station"): ("EV Charging", "ev charging charger"),
+              ("amenity", "fast_food"): ("Fast Food", "fast food restaurant"),
+              ("amenity", "restaurant"): ("Restaurant", "restaurant food"),
+              ("amenity", "cafe"): ("Cafe", "coffee cafe"),
+              ("amenity", "pharmacy"): ("Pharmacy", "pharmacy drugstore"),
+              ("amenity", "car_wash"): ("Car Wash", "car wash"),
+              ("amenity", "vending_machine"): ("Vending Machine", "vending machine"),
+              ("amenity", "ice_cream"): ("Ice Cream", "ice cream"),
+              ("shop", "convenience"): ("Convenience Store", "convenience store"),
+              ("shop", "supermarket"): ("Supermarket", "grocery supermarket"),
+              ("shop", "car_repair"): ("Car Repair", "mechanic car repair auto"),
+              ("shop", "tyres"): ("Tires", "tire tires"),
+              ("amenity", "parking"): ("Parking", "parking"),
+          }
+
+
+          def kind_of(tags):
+              """('Fast Food', extra search words) or None (not a place to list)."""
+              for key in KIND_KEYS:
+                  value = tags.get(key)
+                  if value and (key, value) in KIND_LABEL:
+                      return KIND_LABEL[(key, value)]
+              found = _kind_of(tags)
+              return (found, "") if found else None
+
+
+          def _kind_of(tags):
+              """'Fast Food', 'Supermarket'… or None (not a place to list)."""
+              for key in KIND_KEYS:
+                  value = tags.get(key)
+                  if not value or value == "no":
+                      continue
+                  if key == "amenity" and value in SKIP_AMENITY:
+                      return None
+                  if key == "railway" and value not in ("station", "halt", "tram_stop"):
+                      continue
+                  if key == "public_transport" and value != "station":
+                      continue
+                  if key == "aeroway" and value not in ("aerodrome", "terminal", "heliport"):
+                      continue
+                  if key == "man_made" and value not in ("pier", "lighthouse", "water_tower", "tower"):
+                      continue
+                  if key == "landuse":
+                      if value != "residential":
+                          continue
+                      return "Residential Area"
+                  if key == "building":
+                      return "Apartments" if value == "apartments" else "Building"
+                  if value == "yes":
+                      return key.replace("_", " ").title()
+                  return value.replace("_", " ").replace(";", ", ").title()
+              return None
+
+
+          def centroid(way):
+              lat = lon = 0.0
+              count = 0
+              for node in way.nodes:
+                  if node.location.valid():
+                      lat += node.location.lat
+                      lon += node.location.lon
+                      count += 1
+              if not count:
+                  return None
+              return lat / count, lon / count
+
+
+          def middle(way):
+              nodes = [n for n in way.nodes if n.location.valid()]
+              if not nodes:
+                  return None
+              node = nodes[len(nodes) // 2]
+              return node.location.lat, node.location.lon
+
+
+          class Grid:
+              """Points by ~5 km cell, for "nearest" lookups."""
+
+              def __init__(self, cell=0.05):
+                  self.cell = cell
+                  self.cells = {}
+
+              def key(self, lat, lon):
+                  return int(math.floor(lat / self.cell)), int(math.floor(lon / self.cell))
+
+              def add(self, lat, lon, value):
+                  self.cells.setdefault(self.key(lat, lon), []).append((lat, lon, value))
+
+              def nearest(self, lat, lon, reach=2, test=None):
+                  ky, kx = self.key(lat, lon)
+                  best, best_d = None, None
+                  scale = math.cos(math.radians(lat))
+                  for dy in range(-reach, reach + 1):
+                      for dx in range(-reach, reach + 1):
+                          for plat, plon, value in self.cells.get((ky + dy, kx + dx), ()):
+                              if test and not test(value):
+                                  continue
+                              d = (plat - lat) ** 2 + ((plon - lon) * scale) ** 2
+                              if best_d is None or d < best_d:
+                                  best, best_d = value, d
+                  return best, (math.sqrt(best_d) * 111_000 if best_d is not None else None)
+
+
+          def main(pbf, out, build):
+              started = time.time()
+
+              # 1. Towns and cities, for addresses and streets without addr:city.
+              towns = Grid(0.1)
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE).with_filter(osmium.filter.KeyFilter("place")):
+                  place = obj.tags.get("place")
+                  name = obj.tags.get("name")
+                  if name and place in CITY_KINDS and obj.location.valid():
+                      towns.add(obj.location.lat, obj.location.lon, name)
+              print(f"towns: {sum(len(v) for v in towns.cells.values())}", flush=True)
+
+              def town_near(lat, lon):
+                  name, meters = towns.nearest(lat, lon, reach=2)
+                  return name if meters is not None and meters < 20_000 else ""
+
+              db = sqlite3.connect(out)
+              db.executescript("""
+                  PRAGMA journal_mode = OFF;
+                  PRAGMA synchronous = OFF;
+                  CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+                  CREATE TABLE streets(id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, postcode TEXT,
+                                       lat INTEGER NOT NULL, lon INTEGER NOT NULL);
+                  CREATE TABLE addresses(street INTEGER NOT NULL, number TEXT NOT NULL,
+                                         lat INTEGER NOT NULL, lon INTEGER NOT NULL,
+                                         PRIMARY KEY(street, number)) WITHOUT ROWID;
+                  CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, address TEXT,
+                                      city TEXT, lat INTEGER NOT NULL, lon INTEGER NOT NULL, rank INTEGER NOT NULL);
+              """)
+
+              # Streets: one row per street name and town; every piece of street
+              # in a ~5 km grid, so an address finds its street nearby.
+              streets = {}          # (terms, city terms) -> id
+              street_rows = []
+              street_grid = Grid(0.05)
+              street_post = {}      # id -> postcode
+
+              def street_id(name, city, lat, lon, postcode=None):
+                  key = (terms(name), terms(city))
+                  sid = streets.get(key)
+                  if sid is None:
+                      sid = len(street_rows) + 1
+                      streets[key] = sid
+                      street_rows.append([sid, name, city, postcode, e6(lat), e6(lon)])
+                  elif postcode and not street_rows[sid - 1][3]:
+                      street_rows[sid - 1][3] = postcode
+                  return sid
+
+              addresses = {}        # (street, number) -> (lat, lon)
+              places = []
+              pending_addresses = []  # (name terms, name, number, lat, lon, city, postcode)
+
+              wanted = osmium.filter.KeyFilter("addr:housenumber", "name", "brand", "highway", "place")
+              count = 0
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY).with_locations().with_filter(wanted):
+                  count += 1
+                  if count % 2_000_000 == 0:
+                      print(f"  {count:,} objects, {len(street_rows):,} streets, {len(pending_addresses):,} addresses, {len(places):,} places", flush=True)
+                  tags = obj.tags
+                  if obj.is_node():
+                      if not obj.location.valid():
+                          continue
+                      point = (obj.location.lat, obj.location.lon)
+                  else:
+                      point = None
+
+                  highway = tags.get("highway")
+                  name = tags.get("name") or ""
+                  if obj.is_way() and highway and name and highway not in SKIP_HIGHWAY_STREETS:
+                      mid = middle(obj)
+                      if mid:
+                          city = town_near(*mid)
+                          sid = street_id(name, city, *mid)
+                          street_grid.add(mid[0], mid[1], (terms(name), sid))
+                      continue
+
+                  number = tags.get("addr:housenumber")
+                  street = tags.get("addr:street") or tags.get("addr:place")
+                  if point is None and (number or name or tags.get("place")):
+                      if obj.is_way() and obj.is_closed():
+                          point = centroid(obj)
+                      elif obj.is_way():
+                          point = middle(obj)
+                  if point is None:
+                      continue
+
+                  city = tags.get("addr:city") or ""
+                  postcode = tags.get("addr:postcode")
+                  if number and street:
+                      pending_addresses.append((terms(street), street, number.strip(), point[0], point[1], city, postcode))
+
+                  place = tags.get("place")
+                  if name and place in SETTLEMENT_RANK:
+                      places.append((name, place.replace("_", " ").title(), "", "", point[0], point[1], SETTLEMENT_RANK[place], ""))
+                      continue
+                  if not (name or tags.get("brand")):
+                      continue
+                  found = kind_of(tags)
+                  if not found:
+                      continue
+                  kind, words = found
+                  shown = name or tags.get("brand")
+                  address = f"{number} {street}" if number and street else ""
+                  extra = " ".join(filter(None, [tags.get("brand"), tags.get("cuisine", "").replace(";", " "), words]))
+                  places.append((shown, kind, address, city, point[0], point[1], 10, extra))
+
+              print(f"read {count:,} objects in {time.time() - started:.0f} s", flush=True)
+
+              # Addresses onto streets: the same street name within ~10 km, or a new
+              # street row (an address street with no road drawn).
+              for name_terms, name, number, lat, lon, city, postcode in pending_addresses:
+                  found, meters = street_grid.nearest(lat, lon, reach=2, test=lambda v: v[0] == name_terms)
+                  if found and meters is not None and meters < 10_000:
+                      sid = found[1]
+                      if postcode and not street_rows[sid - 1][3]:
+                          street_rows[sid - 1][3] = postcode
+                  else:
+                      sid = street_id(name, city or town_near(lat, lon), lat, lon, postcode)
+                      street_grid.add(lat, lon, (name_terms, sid))
+                  addresses.setdefault((sid, number), (e6(lat), e6(lon)))
+              del pending_addresses
+
+              db.executemany("INSERT INTO streets VALUES (?,?,?,?,?,?)", street_rows)
+              db.executemany("INSERT INTO addresses VALUES (?,?,?,?)",
+                             ((sid, number, lat, lon) for (sid, number), (lat, lon) in addresses.items()))
+
+              # Places: their town when they don't say.
+              place_rows = []
+              for index, (name, kind, address, city, lat, lon, rank, extra) in enumerate(places, start=1):
+                  if not city and rank >= 10:
+                      city = town_near(lat, lon)
+                  place_rows.append((index, name, kind, address, city, e6(lat), e6(lon), rank, extra))
+              db.executemany("INSERT INTO places VALUES (?,?,?,?,?,?,?,?)", (row[:8] for row in place_rows))
+
+              # Full-text search (prefix indexes for typing).
+              db.executescript("""
+                  CREATE VIRTUAL TABLE streets_fts USING fts4(terms, tokenize=unicode61 "remove_diacritics=2", prefix="1,2,3");
+                  CREATE VIRTUAL TABLE places_fts USING fts4(terms, tokenize=unicode61 "remove_diacritics=2", prefix="1,2,3");
+              """)
+              db.executemany("INSERT INTO streets_fts(docid, terms) VALUES (?, ?)",
+                             ((sid, " ".join(filter(None, [terms(name), terms(city), terms(postcode)])))
+                              for sid, name, city, postcode, _, _ in street_rows))
+              db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
+                             ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
+                              for pid, name, kind, address, city, _, _, _, extra in place_rows))
+              db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
+              db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
+              db.executemany("INSERT INTO meta VALUES (?, ?)", [
+                  ("version", VERSION), ("build", build),
+                  ("streets", str(len(street_rows))), ("addresses", str(len(addresses))), ("places", str(len(place_rows))),
+              ])
+              db.commit()
+              db.execute("VACUUM")
+              db.close()
+              print(f"{len(street_rows):,} streets, {len(addresses):,} addresses, {len(place_rows):,} places "
+                    f"in {time.time() - started:.0f} s", flush=True)
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
           PY
           cat > retry.sh <<'SH'
           # retry CMD…: runs a gh command again when GitHub says its request
@@ -1127,6 +2315,7 @@ jobs:
           echo "BUILD=$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
 
       - name: Build ${{ matrix.state }} directions
+        if: env.MAKE_DIRECTIONS == 'true'
         run: |
           docker pull "$IMAGE"
           docker run --rm -v "$PWD/data:/data" --entrypoint /bin/bash "$IMAGE" -c '
@@ -1170,6 +2359,7 @@ jobs:
           ls -la data
 
       - name: Compress ${{ matrix.state }} directions
+        if: env.MAKE_DIRECTIONS == 'true'
         run: |
           if [ -f data/NO_ROADS ]; then
             echo "NO_ROADS=1" >> "$GITHUB_ENV"
@@ -1198,6 +2388,7 @@ jobs:
           fi
 
       - name: Upload ${{ matrix.state }} directions
+        if: env.MAKE_DIRECTIONS == 'true'
         run: |
           . ./retry.sh
           version=$(echo "$IMAGE" | sed 's/.*://')
@@ -1212,6 +2403,43 @@ jobs:
           # unpacked size, read by the app.
           retry gh release upload "$TAG" "$STATE-routing.deflate#$BUILD v$version $TAR_BYTES" -R "$REPO" --clobber
           echo "$STATE directions uploaded ($BUILD, Valhalla $version)"
+
+      - name: Build ${{ matrix.state }} search
+        if: env.MAKE_SEARCH == 'true'
+        run: |
+          # Room on the disk: the directions are uploaded.
+          rm -f data/tiles.tar "$STATE-routing.deflate"
+          python3 -m pip install --quiet --break-system-packages osmium
+          python3 -I build_search.py data/state.osm.pbf "$STATE-search.sqlite" "$BUILD"
+          db_bytes=$(stat -c %s "$STATE-search.sqlite")
+          echo "DB_BYTES=$db_bytes" >> "$GITHUB_ENV"
+          # Raw DEFLATE, like the directions.
+          python3 -I - "$STATE-search.sqlite" "$STATE-search.deflate" <<'PY'
+          import sys, zlib
+          src, dst = sys.argv[1], sys.argv[2]
+          packer = zlib.compressobj(6, zlib.DEFLATED, -15)
+          with open(src, "rb") as fin, open(dst, "wb") as fout:
+              while True:
+                  chunk = fin.read(8 << 20)
+                  if not chunk:
+                      break
+                  fout.write(packer.compress(chunk))
+              fout.write(packer.flush())
+          PY
+          size=$(stat -c %s "$STATE-search.deflate")
+          echo "$STATE search: $((db_bytes / 1048576)) MB, $((size / 1048576)) MB to download"
+          if [ "$size" -ge 2000000000 ]; then
+            echo "::error::$STATE search is too big for one GitHub file"
+            exit 1
+          fi
+
+      - name: Upload ${{ matrix.state }} search
+        if: env.MAKE_SEARCH == 'true'
+        run: |
+          . ./retry.sh
+          # Label "20261226 412345678": build and unpacked size, read by the app.
+          retry gh release upload "$TAG" "$STATE-search.deflate#$BUILD $DB_BYTES" -R "$REPO" --clobber
+          echo "$STATE search uploaded ($BUILD)"
 
   publish:
     needs: [setup, cut, directions]
@@ -1342,6 +2570,33 @@ jobs:
               for country_id in first:
                   visit(country_id, by_id[country_id]["properties"]["name"])
 
+              # Geofabrik also offers combined regions (dach = Germany + Austria +
+              # Switzerland, sea = South-East Asia…) next to their parts. They repeat
+              # regions already chosen, are huge, and their directions can't be
+              # built: leave them out when at least two of their parts are listed.
+              COMBINED = {"dach", "alps", "britain-and-ireland", "great-britain", "sea",
+                          "south-africa-and-lesotho"}
+
+              def inside(inner, outer):
+                  w, s_, e, n = inner
+                  W, S, E, N = outer
+                  if W > E or w > e:
+                      return False
+                  return w >= W - 0.01 and e <= E + 0.01 and s_ >= S - 0.01 and n <= N + 0.01
+
+              combined = set()
+              for region_id, _ in chosen:
+                  if region_id not in COMBINED:
+                      continue
+                  outer = bbox(by_id[region_id]["geometry"])
+                  parts = [other for other, _ in chosen if other != region_id and other not in COMBINED
+                           and inside(bbox(by_id[other]["geometry"]), outer)]
+                  if len(parts) >= 2:
+                      combined.add(region_id)
+              if combined:
+                  print("Combined regions left out (their parts are listed): " + ", ".join(sorted(combined)))
+              chosen = [(region_id, country) for region_id, country in chosen if region_id not in combined]
+
               features = []
               for region_id, country in chosen:
                   source = by_id[region_id]
@@ -1402,7 +2657,7 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads = {}, set()
+                  routing, no_roads, search = {}, set(), {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
                       if name.endswith("-routing.none"):
@@ -1411,6 +2666,14 @@ jobs:
                           continue
                       if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
                           leftovers.append(name)
+                          continue
+                      if name.endswith("-search.deflate"):
+                          # Label "20261226 412345678": build, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 2 and label[1].isdigit():
+                              search[name[: -len("-search.deflate")]] = {
+                                  "bytes": asset["size"], "dbBytes": int(label[1]), "build": label[0],
+                              }
                           continue
                       if name.endswith("-routing.deflate"):
                           # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
@@ -1442,6 +2705,8 @@ jobs:
                           entry["routing"] = routing[code]
                       elif code in no_roads:
                           entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
                       entries[code] = entry
 
               states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
@@ -1453,18 +2718,22 @@ jobs:
               with open(out_path, "w") as f:
                   json.dump(manifest, f, separators=(",", ":"))
 
-              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) for s in states)
+              total = sum(s["bytes"] + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
               lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
               for group in sorted({s["group"] for s in states}):
                   in_group = [s for s in states if s["group"] == group]
                   with_directions = sum(1 for s in in_group if "routing" in s)
-                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions")
+                  with_search = sum(1 for s in in_group if "search" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search")
               missing = sorted(code for code, region in regions.items() if code not in entries)
               if missing:
                   lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
               no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
               if no_directions:
                   lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
+              no_search = sorted(s["code"] for s in states if "search" not in s)
+              if no_search and len(no_search) < len(states):
+                  lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
               if leftovers:
                   lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
               text = "\n".join(lines) + "\n"
@@ -1476,6 +2745,357 @@ jobs:
 
           if __name__ == "__main__":
               main(*sys.argv[1:5])
+          PY
+          cat > build_search.py <<'PY'
+          """Builds FindMap's search file for one region from its OpenStreetMap
+          download: addresses, streets and places (businesses, parks, cities…),
+          in SQLite with full-text search, for searching on the iPhone with no
+          Apple Maps.
+
+          usage: build_search.py region.osm.pbf out.sqlite BUILD
+
+          Tables:
+            streets(id, name, city, postcode, lat, lon)       one per street and town
+            streets_fts(terms)                                 docid = streets.id
+            addresses(street, number, lat, lon)                house numbers
+            places(id, name, kind, address, city, lat, lon, rank)
+            places_fts(terms)                                  docid = places.id
+            meta(key, value)
+          lat/lon are degrees × 1,000,000. "terms" are the words to search,
+          written the way search() in the app writes what's typed (terms() below
+          and OwnSearch.terms in the app must stay the same).
+          """
+          import math
+          import re
+          import sqlite3
+          import sys
+          import time
+          import unicodedata
+
+          import osmium
+
+          VERSION = "1"
+
+          # Street words written short, both here and in the app, so "W Main St"
+          # finds "West Main Street".
+          SHORT = {
+              "north": "n", "south": "s", "east": "e", "west": "w",
+              "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+              "street": "st", "avenue": "ave", "av": "ave", "road": "rd", "boulevard": "blvd",
+              "drive": "dr", "lane": "ln", "court": "ct", "place": "pl", "highway": "hwy",
+              "parkway": "pkwy", "circle": "cir", "terrace": "ter", "trail": "trl",
+              "square": "sq", "freeway": "fwy", "expressway": "expy", "alley": "aly",
+              "crossing": "xing", "center": "ctr", "centre": "ctr", "heights": "hts",
+              "junction": "jct", "mount": "mt", "mountain": "mtn", "point": "pt",
+              "plaza": "plz", "route": "rte", "saint": "st", "fort": "ft", "cove": "cv",
+              "creek": "crk", "lake": "lk", "ridge": "rdg", "valley": "vly",
+              "village": "vlg", "station": "sta", "interstate": "i", "suite": "ste",
+          }
+
+
+          def terms(text):
+              """Lowercase, accents off, apostrophes dropped, words only, street
+              words short."""
+              if not text:
+                  return ""
+              text = unicodedata.normalize("NFKD", text.lower())
+              text = "".join(c for c in text if not unicodedata.combining(c))
+              text = text.replace("'", "").replace("\u2019", "").replace("_", " ")
+              words = re.findall(r"\w+", text)
+              return " ".join(SHORT.get(w, w) for w in words)
+
+
+          def e6(value):
+              return int(round(value * 1_000_000))
+
+
+          # Places worth finding, and what to call them.
+          SKIP_AMENITY = {
+              "bench", "waste_basket", "waste_disposal", "bicycle_parking", "parking_space",
+              "parking_entrance", "telephone", "post_box", "clock", "grit_bin", "hunting_stand",
+              "shelter", "recycling", "motorcycle_parking", "loading_dock", "lounger",
+              "watering_place", "letter_box", "vacuum_cleaner", "atm_kiosk",
+          }
+          SKIP_HIGHWAY_STREETS = {
+              "footway", "path", "cycleway", "steps", "bridleway", "corridor", "platform",
+              "proposed", "construction", "elevator", "bus_stop", "abandoned", "razed", "via_ferrata",
+          }
+          SETTLEMENT_RANK = {
+              "city": 1, "town": 2, "village": 3, "suburb": 4, "borough": 4, "quarter": 5,
+              "hamlet": 5, "neighbourhood": 6, "locality": 7, "island": 6, "isolated_dwelling": 8,
+          }
+          CITY_KINDS = {"city", "town", "village"}
+          KIND_KEYS = ["amenity", "shop", "tourism", "leisure", "office", "craft", "healthcare",
+                       "historic", "aeroway", "railway", "public_transport", "man_made", "building", "landuse"]
+
+
+          # Better names, and words people search for them by.
+          KIND_LABEL = {
+              ("amenity", "toilets"): ("Restroom", "bathroom restroom toilet"),
+              ("amenity", "fuel"): ("Gas Station", "gas station fuel"),
+              ("amenity", "charging_station"): ("EV Charging", "ev charging charger"),
+              ("amenity", "fast_food"): ("Fast Food", "fast food restaurant"),
+              ("amenity", "restaurant"): ("Restaurant", "restaurant food"),
+              ("amenity", "cafe"): ("Cafe", "coffee cafe"),
+              ("amenity", "pharmacy"): ("Pharmacy", "pharmacy drugstore"),
+              ("amenity", "car_wash"): ("Car Wash", "car wash"),
+              ("amenity", "vending_machine"): ("Vending Machine", "vending machine"),
+              ("amenity", "ice_cream"): ("Ice Cream", "ice cream"),
+              ("shop", "convenience"): ("Convenience Store", "convenience store"),
+              ("shop", "supermarket"): ("Supermarket", "grocery supermarket"),
+              ("shop", "car_repair"): ("Car Repair", "mechanic car repair auto"),
+              ("shop", "tyres"): ("Tires", "tire tires"),
+              ("amenity", "parking"): ("Parking", "parking"),
+          }
+
+
+          def kind_of(tags):
+              """('Fast Food', extra search words) or None (not a place to list)."""
+              for key in KIND_KEYS:
+                  value = tags.get(key)
+                  if value and (key, value) in KIND_LABEL:
+                      return KIND_LABEL[(key, value)]
+              found = _kind_of(tags)
+              return (found, "") if found else None
+
+
+          def _kind_of(tags):
+              """'Fast Food', 'Supermarket'… or None (not a place to list)."""
+              for key in KIND_KEYS:
+                  value = tags.get(key)
+                  if not value or value == "no":
+                      continue
+                  if key == "amenity" and value in SKIP_AMENITY:
+                      return None
+                  if key == "railway" and value not in ("station", "halt", "tram_stop"):
+                      continue
+                  if key == "public_transport" and value != "station":
+                      continue
+                  if key == "aeroway" and value not in ("aerodrome", "terminal", "heliport"):
+                      continue
+                  if key == "man_made" and value not in ("pier", "lighthouse", "water_tower", "tower"):
+                      continue
+                  if key == "landuse":
+                      if value != "residential":
+                          continue
+                      return "Residential Area"
+                  if key == "building":
+                      return "Apartments" if value == "apartments" else "Building"
+                  if value == "yes":
+                      return key.replace("_", " ").title()
+                  return value.replace("_", " ").replace(";", ", ").title()
+              return None
+
+
+          def centroid(way):
+              lat = lon = 0.0
+              count = 0
+              for node in way.nodes:
+                  if node.location.valid():
+                      lat += node.location.lat
+                      lon += node.location.lon
+                      count += 1
+              if not count:
+                  return None
+              return lat / count, lon / count
+
+
+          def middle(way):
+              nodes = [n for n in way.nodes if n.location.valid()]
+              if not nodes:
+                  return None
+              node = nodes[len(nodes) // 2]
+              return node.location.lat, node.location.lon
+
+
+          class Grid:
+              """Points by ~5 km cell, for "nearest" lookups."""
+
+              def __init__(self, cell=0.05):
+                  self.cell = cell
+                  self.cells = {}
+
+              def key(self, lat, lon):
+                  return int(math.floor(lat / self.cell)), int(math.floor(lon / self.cell))
+
+              def add(self, lat, lon, value):
+                  self.cells.setdefault(self.key(lat, lon), []).append((lat, lon, value))
+
+              def nearest(self, lat, lon, reach=2, test=None):
+                  ky, kx = self.key(lat, lon)
+                  best, best_d = None, None
+                  scale = math.cos(math.radians(lat))
+                  for dy in range(-reach, reach + 1):
+                      for dx in range(-reach, reach + 1):
+                          for plat, plon, value in self.cells.get((ky + dy, kx + dx), ()):
+                              if test and not test(value):
+                                  continue
+                              d = (plat - lat) ** 2 + ((plon - lon) * scale) ** 2
+                              if best_d is None or d < best_d:
+                                  best, best_d = value, d
+                  return best, (math.sqrt(best_d) * 111_000 if best_d is not None else None)
+
+
+          def main(pbf, out, build):
+              started = time.time()
+
+              # 1. Towns and cities, for addresses and streets without addr:city.
+              towns = Grid(0.1)
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE).with_filter(osmium.filter.KeyFilter("place")):
+                  place = obj.tags.get("place")
+                  name = obj.tags.get("name")
+                  if name and place in CITY_KINDS and obj.location.valid():
+                      towns.add(obj.location.lat, obj.location.lon, name)
+              print(f"towns: {sum(len(v) for v in towns.cells.values())}", flush=True)
+
+              def town_near(lat, lon):
+                  name, meters = towns.nearest(lat, lon, reach=2)
+                  return name if meters is not None and meters < 20_000 else ""
+
+              db = sqlite3.connect(out)
+              db.executescript("""
+                  PRAGMA journal_mode = OFF;
+                  PRAGMA synchronous = OFF;
+                  CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+                  CREATE TABLE streets(id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT, postcode TEXT,
+                                       lat INTEGER NOT NULL, lon INTEGER NOT NULL);
+                  CREATE TABLE addresses(street INTEGER NOT NULL, number TEXT NOT NULL,
+                                         lat INTEGER NOT NULL, lon INTEGER NOT NULL,
+                                         PRIMARY KEY(street, number)) WITHOUT ROWID;
+                  CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, address TEXT,
+                                      city TEXT, lat INTEGER NOT NULL, lon INTEGER NOT NULL, rank INTEGER NOT NULL);
+              """)
+
+              # Streets: one row per street name and town; every piece of street
+              # in a ~5 km grid, so an address finds its street nearby.
+              streets = {}          # (terms, city terms) -> id
+              street_rows = []
+              street_grid = Grid(0.05)
+              street_post = {}      # id -> postcode
+
+              def street_id(name, city, lat, lon, postcode=None):
+                  key = (terms(name), terms(city))
+                  sid = streets.get(key)
+                  if sid is None:
+                      sid = len(street_rows) + 1
+                      streets[key] = sid
+                      street_rows.append([sid, name, city, postcode, e6(lat), e6(lon)])
+                  elif postcode and not street_rows[sid - 1][3]:
+                      street_rows[sid - 1][3] = postcode
+                  return sid
+
+              addresses = {}        # (street, number) -> (lat, lon)
+              places = []
+              pending_addresses = []  # (name terms, name, number, lat, lon, city, postcode)
+
+              wanted = osmium.filter.KeyFilter("addr:housenumber", "name", "brand", "highway", "place")
+              count = 0
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY).with_locations().with_filter(wanted):
+                  count += 1
+                  if count % 2_000_000 == 0:
+                      print(f"  {count:,} objects, {len(street_rows):,} streets, {len(pending_addresses):,} addresses, {len(places):,} places", flush=True)
+                  tags = obj.tags
+                  if obj.is_node():
+                      if not obj.location.valid():
+                          continue
+                      point = (obj.location.lat, obj.location.lon)
+                  else:
+                      point = None
+
+                  highway = tags.get("highway")
+                  name = tags.get("name") or ""
+                  if obj.is_way() and highway and name and highway not in SKIP_HIGHWAY_STREETS:
+                      mid = middle(obj)
+                      if mid:
+                          city = town_near(*mid)
+                          sid = street_id(name, city, *mid)
+                          street_grid.add(mid[0], mid[1], (terms(name), sid))
+                      continue
+
+                  number = tags.get("addr:housenumber")
+                  street = tags.get("addr:street") or tags.get("addr:place")
+                  if point is None and (number or name or tags.get("place")):
+                      if obj.is_way() and obj.is_closed():
+                          point = centroid(obj)
+                      elif obj.is_way():
+                          point = middle(obj)
+                  if point is None:
+                      continue
+
+                  city = tags.get("addr:city") or ""
+                  postcode = tags.get("addr:postcode")
+                  if number and street:
+                      pending_addresses.append((terms(street), street, number.strip(), point[0], point[1], city, postcode))
+
+                  place = tags.get("place")
+                  if name and place in SETTLEMENT_RANK:
+                      places.append((name, place.replace("_", " ").title(), "", "", point[0], point[1], SETTLEMENT_RANK[place], ""))
+                      continue
+                  if not (name or tags.get("brand")):
+                      continue
+                  found = kind_of(tags)
+                  if not found:
+                      continue
+                  kind, words = found
+                  shown = name or tags.get("brand")
+                  address = f"{number} {street}" if number and street else ""
+                  extra = " ".join(filter(None, [tags.get("brand"), tags.get("cuisine", "").replace(";", " "), words]))
+                  places.append((shown, kind, address, city, point[0], point[1], 10, extra))
+
+              print(f"read {count:,} objects in {time.time() - started:.0f} s", flush=True)
+
+              # Addresses onto streets: the same street name within ~10 km, or a new
+              # street row (an address street with no road drawn).
+              for name_terms, name, number, lat, lon, city, postcode in pending_addresses:
+                  found, meters = street_grid.nearest(lat, lon, reach=2, test=lambda v: v[0] == name_terms)
+                  if found and meters is not None and meters < 10_000:
+                      sid = found[1]
+                      if postcode and not street_rows[sid - 1][3]:
+                          street_rows[sid - 1][3] = postcode
+                  else:
+                      sid = street_id(name, city or town_near(lat, lon), lat, lon, postcode)
+                      street_grid.add(lat, lon, (name_terms, sid))
+                  addresses.setdefault((sid, number), (e6(lat), e6(lon)))
+              del pending_addresses
+
+              db.executemany("INSERT INTO streets VALUES (?,?,?,?,?,?)", street_rows)
+              db.executemany("INSERT INTO addresses VALUES (?,?,?,?)",
+                             ((sid, number, lat, lon) for (sid, number), (lat, lon) in addresses.items()))
+
+              # Places: their town when they don't say.
+              place_rows = []
+              for index, (name, kind, address, city, lat, lon, rank, extra) in enumerate(places, start=1):
+                  if not city and rank >= 10:
+                      city = town_near(lat, lon)
+                  place_rows.append((index, name, kind, address, city, e6(lat), e6(lon), rank, extra))
+              db.executemany("INSERT INTO places VALUES (?,?,?,?,?,?,?,?)", (row[:8] for row in place_rows))
+
+              # Full-text search (prefix indexes for typing).
+              db.executescript("""
+                  CREATE VIRTUAL TABLE streets_fts USING fts4(terms, tokenize=unicode61 "remove_diacritics=2", prefix="1,2,3");
+                  CREATE VIRTUAL TABLE places_fts USING fts4(terms, tokenize=unicode61 "remove_diacritics=2", prefix="1,2,3");
+              """)
+              db.executemany("INSERT INTO streets_fts(docid, terms) VALUES (?, ?)",
+                             ((sid, " ".join(filter(None, [terms(name), terms(city), terms(postcode)])))
+                              for sid, name, city, postcode, _, _ in street_rows))
+              db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
+                             ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
+                              for pid, name, kind, address, city, _, _, _, extra in place_rows))
+              db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
+              db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
+              db.executemany("INSERT INTO meta VALUES (?, ?)", [
+                  ("version", VERSION), ("build", build),
+                  ("streets", str(len(street_rows))), ("addresses", str(len(addresses))), ("places", str(len(place_rows))),
+              ])
+              db.commit()
+              db.execute("VACUUM")
+              db.close()
+              print(f"{len(street_rows):,} streets, {len(addresses):,} addresses, {len(place_rows):,} places "
+                    f"in {time.time() - started:.0f} s", flush=True)
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
           PY
           cat > retry.sh <<'SH'
           # retry CMD…: runs a gh command again when GitHub says its request
