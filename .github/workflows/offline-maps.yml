@@ -693,6 +693,8 @@ jobs:
               db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
                              ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
                               for pid, name, kind, address, city, _, _, _, extra in place_rows))
+              # Places in a box (the businesses at a spot).
+              db.execute("CREATE INDEX places_lat ON places(lat)")
               db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
               db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
               db.executemany("INSERT INTO meta VALUES (?, ?)", [
@@ -1492,6 +1494,8 @@ jobs:
               db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
                              ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
                               for pid, name, kind, address, city, _, _, _, extra in place_rows))
+              # Places in a box (the businesses at a spot).
+              db.execute("CREATE INDEX places_lat ON places(lat)")
               db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
               db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
               db.executemany("INSERT INTO meta VALUES (?, ?)", [
@@ -2233,6 +2237,8 @@ jobs:
               db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
                              ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
                               for pid, name, kind, address, city, _, _, _, extra in place_rows))
+              # Places in a box (the businesses at a spot).
+              db.execute("CREATE INDEX places_lat ON places(lat)")
               db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
               db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
               db.executemany("INSERT INTO meta VALUES (?, ?)", [
@@ -3081,6 +3087,8 @@ jobs:
               db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
                              ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
                               for pid, name, kind, address, city, _, _, _, extra in place_rows))
+              # Places in a box (the businesses at a spot).
+              db.execute("CREATE INDEX places_lat ON places(lat)")
               db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
               db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
               db.executemany("INSERT INTO meta VALUES (?, ?)", [
