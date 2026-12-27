@@ -2595,8 +2595,13 @@ jobs:
         run: |
           # Room on the disk: the directions are uploaded.
           rm -f data/tiles.tar "$STATE-routing.deflate"
-          python3 -m pip install --quiet --break-system-packages osmium
-          python3 -I build_search.py data/state.osm.pbf "$STATE-search.sqlite" "$BUILD"
+          # Its own Python (python3 -I skips packages pip put in the user's
+          # folder, which is where it puts them on the newer runners).
+          python3 -m venv /tmp/osm || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv && python3 -m venv /tmp/osm
+          }
+          /tmp/osm/bin/pip install --quiet osmium
+          /tmp/osm/bin/python -I build_search.py data/state.osm.pbf "$STATE-search.sqlite" "$BUILD"
           db_bytes=$(stat -c %s "$STATE-search.sqlite")
           echo "DB_BYTES=$db_bytes" >> "$GITHUB_ENV"
           # Raw DEFLATE, like the directions.
