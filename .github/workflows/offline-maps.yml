@@ -272,9 +272,15 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads, search, own = {}, set(), {}, {}
+                  routing, no_roads, search, own, gov = {}, set(), {}, {}, {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-gov.pmtiles"):
+                          # Test map from US government data only. Label "20261228 v1".
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          gov[name[: -len("-gov.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": 1}
+                          continue
                       if name.endswith("-fm.pmtiles"):
                           # FindMap's own map. Label "20261228 v1": build, tile layout version.
                           label = (asset.get("label") or "").split()
@@ -307,7 +313,8 @@ jobs:
                               }
                   for asset in release.get("assets", []):
                       name = asset["name"]
-                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles"):
+                      if (not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles")
+                              or name.endswith("-gov.pmtiles")):
                           continue
                       code = name[: -len(".pmtiles")]
                       region = regions.get(code)
@@ -331,6 +338,8 @@ jobs:
                           entry["search"] = search[code]
                       if code in own:
                           entry["own"] = own[code]
+                      if code in gov:
+                          entry["gov"] = gov[code]
                       entries[code] = entry
                   # Regions with only FindMap's own map (no classic file made).
                   for code, info in own.items():
@@ -1174,9 +1183,15 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads, search, own = {}, set(), {}, {}
+                  routing, no_roads, search, own, gov = {}, set(), {}, {}, {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-gov.pmtiles"):
+                          # Test map from US government data only. Label "20261228 v1".
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          gov[name[: -len("-gov.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": 1}
+                          continue
                       if name.endswith("-fm.pmtiles"):
                           # FindMap's own map. Label "20261228 v1": build, tile layout version.
                           label = (asset.get("label") or "").split()
@@ -1209,7 +1224,8 @@ jobs:
                               }
                   for asset in release.get("assets", []):
                       name = asset["name"]
-                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles"):
+                      if (not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles")
+                              or name.endswith("-gov.pmtiles")):
                           continue
                       code = name[: -len(".pmtiles")]
                       region = regions.get(code)
@@ -1233,6 +1249,8 @@ jobs:
                           entry["search"] = search[code]
                       if code in own:
                           entry["own"] = own[code]
+                      if code in gov:
+                          entry["gov"] = gov[code]
                       entries[code] = entry
                   # Regions with only FindMap's own map (no classic file made).
                   for code, info in own.items():
@@ -2019,9 +2037,15 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads, search, own = {}, set(), {}, {}
+                  routing, no_roads, search, own, gov = {}, set(), {}, {}, {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-gov.pmtiles"):
+                          # Test map from US government data only. Label "20261228 v1".
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          gov[name[: -len("-gov.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": 1}
+                          continue
                       if name.endswith("-fm.pmtiles"):
                           # FindMap's own map. Label "20261228 v1": build, tile layout version.
                           label = (asset.get("label") or "").split()
@@ -2054,7 +2078,8 @@ jobs:
                               }
                   for asset in release.get("assets", []):
                       name = asset["name"]
-                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles"):
+                      if (not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles")
+                              or name.endswith("-gov.pmtiles")):
                           continue
                       code = name[: -len(".pmtiles")]
                       region = regions.get(code)
@@ -2078,6 +2103,8 @@ jobs:
                           entry["search"] = search[code]
                       if code in own:
                           entry["own"] = own[code]
+                      if code in gov:
+                          entry["gov"] = gov[code]
                       entries[code] = entry
                   # Regions with only FindMap's own map (no classic file made).
                   for code, info in own.items():
@@ -2600,11 +2627,11 @@ jobs:
            *   land      parks, woods, farms, towns...      c
            *   parking   parking lots                       c = lot | garage, private
            *   building  building outlines (z13+)           c = (only for special ones)
-           *   road      roads, paths, rail, ferries        c, name, ref, net, link, oneway, br, private, svc
+           *   road      roads, trails, paths, rail, ferries c, name, ref, net, link, oneway, br, private, svc, hard
            *   border    country and state lines            lvl = 2 | 4
            *   place     cities, towns, neighbourhoods      c, name, r (rank)
            *   label     names of complexes and buildings   c, name
-           *   poi       places a driver looks for          c, name
+           *   poi       places a driver looks for          c, name, ele (peaks)
            *   addr      house numbers (z14)                n
            *   gate      entrances and gates (z14)          c = entrance | gate | barrier, private
            */
@@ -2616,6 +2643,9 @@ jobs:
 
             private record Border(long id, int level) implements OsmRelationInfo {}
 
+            /** A hiking trail (route=hiking/foot relation): its ways are drawn as trails. */
+            private record Trail(long id, String name) implements OsmRelationInfo {}
+
             @Override
             public List<OsmRelationInfo> preprocessOsmRelation(OsmElement.Relation relation) {
               if (relation.hasTag("type", "boundary") && relation.hasTag("boundary", "administrative")) {
@@ -2623,6 +2653,10 @@ jobs:
                 if (level.equals("2") || level.equals("4")) {
                   return List.of(new Border(relation.id(), Integer.parseInt(level)));
                 }
+              }
+              if (relation.hasTag("type", "route") && relation.hasTag("route", "hiking", "foot")) {
+                String n = relation.getString("name");
+                return List.of(new Trail(relation.id(), n == null || n.isBlank() ? null : n.strip()));
               }
               return null;
             }
@@ -2746,21 +2780,40 @@ jobs:
             private void poi(SourceFeature f, FeatureCollector out, String name, double area) {
               String c = poiClass(f);
               if (c == null) return;
-              if (name == null && !c.equals("fuel") && !c.equals("parking") && !c.equals("charging") && !c.equals("toilets")) return;
+              if (name == null && !Set.of("fuel", "parking", "charging", "toilets", "peak", "water", "trailhead", "camp", "shelter",
+                "viewpoint").contains(c)) return;
               int min = switch (c) {
                 case "airport" -> 9;
+                case "peak" -> name != null ? 11 : 13;
                 case "hospital", "university" -> 12;
-                case "fuel", "station", "mall", "stadium" -> 13;
+                case "fuel", "station", "mall", "stadium", "trailhead" -> 13;
                 default -> 14;
               };
               var p = (area > 0 ? out.pointOnSurface("poi") : out.point("poi"))
                 .setAttr("c", c).setAttr("name", name).setZoomRange(min, 14).setBufferPixels(32);
+              if (c.equals("peak")) {
+                // Height in meters (the style shows feet); higher peaks win the space zoomed out.
+                int ele = 0;
+                try {
+                  String e = f.getString("ele", "").replace(",", ".").replaceAll("[^0-9.\\-]", "");
+                  if (!e.isBlank()) ele = (int) Math.round(Double.parseDouble(e));
+                } catch (NumberFormatException ignored) {}
+                if (ele != 0) p.setAttr("ele", ele);
+                p.setSortKeyDescending(Math.max(0, Math.min(9000, ele)));
+              }
               if (min < 14) p.setPointLabelGridSizeAndLimit(13, 64, 4);
               String brand = f.getString("brand");
               if (c.equals("fuel") && brand != null && name == null) p.setAttr("name", brand);
             }
 
             private static String poiClass(SourceFeature f) {
+              // Outdoors (hiking)
+              if (f.hasTag("natural", "peak", "volcano")) return "peak";
+              if (f.hasTag("tourism", "viewpoint")) return "viewpoint";
+              if (f.hasTag("highway", "trailhead")) return "trailhead";
+              if (f.hasTag("amenity", "drinking_water", "water_point") || f.hasTag("natural", "spring")) return "water";
+              if (f.hasTag("tourism", "camp_site", "caravan_site")) return "camp";
+              if (f.hasTag("amenity", "shelter") || f.hasTag("tourism", "wilderness_hut", "alpine_hut")) return "shelter";
               String amenity = f.getString("amenity", "");
               switch (amenity) {
                 case "fuel": return "fuel";
@@ -2960,6 +3013,22 @@ jobs:
 
               // Roads
               if (!f.hasTag("highway")) return;
+              // Hiking trails: from a trail relation, a named or rated path, or a track out of town.
+              var trails = f.relationInfo(Trail.class);
+              boolean trail = !trails.isEmpty() || f.hasTag("highway", "path", "bridleway") && (name != null || f.hasTag("sac_scale")
+                || f.hasTag("trail_visibility")) || f.hasTag("highway", "path") && f.hasTag("foot", "designated", "yes") && f.hasTag("surface",
+                "ground", "dirt", "gravel", "rock", "grass", "sand", "unpaved", "compacted", "fine_gravel");
+              if (trail && f.hasTag("highway", "path", "footway", "bridleway", "track", "steps")) {
+                String trailName = name;
+                if (trailName == null) for (var t : trails) if (t.relation().name() != null) { trailName = t.relation().name(); break; }
+                var t = out.line("road").setAttr("c", "trail").setZoomRange(12, 14).setMinPixelSize(0)
+                  .setPixelToleranceBelowZoom(13, 0.3).setBufferPixels(8)
+                  .setAttrWithMinzoom("name", trailName, 13);
+                if (f.hasTag("sac_scale", "demanding_mountain_hiking", "alpine_hiking", "demanding_alpine_hiking", "difficult_alpine_hiking"))
+                  t.setAttrWithMinzoom("hard", 1, 13);
+                brunnel(f, t, 13);
+                return;
+              }
               if (f.hasTag("area", "yes") || f.hasTag("highway", "proposed", "construction", "abandoned", "platform", "raceway", "bus_stop", "elevator")) return;
               String h = f.getString("highway");
               boolean link = h.endsWith("_link");
@@ -3624,9 +3693,15 @@ jobs:
                   tag = release.get("tag_name", "")
                   if tag != "maps" and not tag.startswith("maps-"):
                       continue
-                  routing, no_roads, search, own = {}, set(), {}, {}
+                  routing, no_roads, search, own, gov = {}, set(), {}, {}, {}
                   for asset in release.get("assets", []):
                       name = asset["name"]
+                      if name.endswith("-gov.pmtiles"):
+                          # Test map from US government data only. Label "20261228 v1".
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          gov[name[: -len("-gov.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": 1}
+                          continue
                       if name.endswith("-fm.pmtiles"):
                           # FindMap's own map. Label "20261228 v1": build, tile layout version.
                           label = (asset.get("label") or "").split()
@@ -3659,7 +3734,8 @@ jobs:
                               }
                   for asset in release.get("assets", []):
                       name = asset["name"]
-                      if not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles"):
+                      if (not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles")
+                              or name.endswith("-gov.pmtiles")):
                           continue
                       code = name[: -len(".pmtiles")]
                       region = regions.get(code)
@@ -3683,6 +3759,8 @@ jobs:
                           entry["search"] = search[code]
                       if code in own:
                           entry["own"] = own[code]
+                      if code in gov:
+                          entry["gov"] = gov[code]
                       entries[code] = entry
                   # Regions with only FindMap's own map (no classic file made).
                   for code, info in own.items():
