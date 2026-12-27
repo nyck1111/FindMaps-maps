@@ -1,0 +1,56 @@
+# The year / make / model list for FindMap's Add Vehicle screen, from the
+# U.S. government's free vehicle database (NHTSA vPIC, public domain).
+# Goes on the release "vehicles" as vehicles.json; the app downloads it
+# so the list works with no signal.
+name: Vehicle list
+
+on:
+  schedule:
+    # Monthly, the 14th (new model years show up through the year).
+    - cron: "23 9 14 * *"
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Rebuild every year since 1981 (otherwise only the newest 3)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vehicle-list
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Make sure the release exists
+        run: |
+          gh release view vehicles -R "$REPO" >/dev/null 2>&1 || \
+            gh release create vehicles -R "$REPO" --title "Vehicle list" \
+              --notes "Year, make and model list for FindMap, from NHTSA vPIC (U.S. government, public domain)."
+
+      - name: Get the last list
+        run: |
+          gh release download vehicles -R "$REPO" -p vehicles.json -O previous.json --clobber || echo "{}" > previous.json
+
+      - name: Build the list
+        env:
+          FULL: ${{ inputs.full && '--full' || '' }}
+        run: |
+          python3 -I vehicles/build_vehicle_list.py vehicles.json --previous previous.json $FULL
+          ls -la vehicles.json
+
+      - name: Upload
+        run: |
+          gh release upload vehicles vehicles.json -R "$REPO" --clobber
+          echo "vehicles.json uploaded"
