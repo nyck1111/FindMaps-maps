@@ -1,0 +1,938 @@
+# A TEST map of one US state made only from US government data (public
+# domain, no credit needed): Census Bureau TIGER/Line roads, water, towns,
+# counties and landmarks, and the US DOT National Address Database's house
+# numbers. Same layout as FindMap's own map files, so the app draws it with
+# FindMap's design (Settings → Map → Map Look → US Gov (Test)).
+# Uploads XX-gov.pmtiles to the "maps" release and updates the app's list.
+name: Government map (test)
+
+on:
+  workflow_dispatch:
+    inputs:
+      state:
+        description: "US state (two letters)"
+        default: "AZ"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: government-map
+  cancel-in-progress: false
+
+env:
+  LIST_TAG: maps
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+  PLANETILER: https://github.com/onthegomap/planetiler/releases/download/v0.12.0/planetiler.jar
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      STATE: ${{ inputs.state || 'AZ' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Write the helper scripts
+        run: |
+          cat > select_regions.py <<'PY'
+          """Picks the regions for one area (a continent) from Geofabrik's index and
+          writes regions-<area>.geojson: one feature per downloadable region, with
+          code, name, group, country, release, pbf and bbox.
+
+          A country whose OpenStreetMap file is bigger than SPLIT_BYTES is split
+          into its Geofabrik sub-regions (Germany into its states, and so on), so
+          each download stays a sensible size and fits GitHub's 2 GiB file limit.
+
+          usage: select_regions.py AREA index-v1.json states.geojson OUT.geojson
+          """
+          import concurrent.futures
+          import json
+          import sys
+          import urllib.request
+
+          SPLIT_BYTES = 600 * 1024 * 1024
+          AREAS = {
+              # area: (the countries, as Geofabrik ids or "children of" a continent, shown as)
+              "north-america": (["canada", "greenland", "mexico"], "North America"),
+              "central-america": ("central-america", "Central America"),
+              "south-america": ("south-america", "South America"),
+              "europe": ("europe", "Europe"),
+              "asia": ("asia", "Asia"),
+              "africa": ("africa", "Africa"),
+              "australia-oceania": ("australia-oceania", "Australia and Oceania"),
+              # Russia is its own top level at Geofabrik; its parts are the federal districts.
+              "russia": (["russia"], "Russia"),
+          }
+
+
+          def pbf_size(url):
+              request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "FindMap offline maps"})
+              for _ in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return int(response.headers.get("Content-Length") or 0)
+                  except Exception:
+                      pass
+              return 0
+
+
+          def bbox(geometry):
+              """[west, south, east, north]; west > east when it crosses 180°."""
+              polys = geometry["coordinates"] if geometry["type"] == "MultiPolygon" else [geometry["coordinates"]]
+              xs = [x for poly in polys for ring in poly for x, _ in ring]
+              ys = [y for poly in polys for ring in poly for _, y in ring]
+              west, east = min(xs), max(xs)
+              if east - west > 300:
+                  # Crosses the 180° line (Fiji, Chukotka…): the box is the part
+                  # from the most western positive longitude round to the most
+                  # eastern negative one.
+                  positives = [x for x in xs if x >= 0]
+                  negatives = [x for x in xs if x < 0]
+                  west, east = min(positives), max(negatives)
+              r = lambda v: round(v, 3)
+              return [r(west), r(min(ys)), r(east), r(max(ys))]
+
+
+          def code_for(geofabrik_id):
+              return geofabrik_id.replace("/", "-")
+
+
+          def main(area, index_path, states_path, out_path):
+              if area == "us":
+                  with open(states_path) as f:
+                      states = json.load(f)
+                  features = []
+                  for feature in states["features"]:
+                      p = feature["properties"]
+                      slug = p["name"].lower().replace(" ", "-")
+                      features.append({
+                          "type": "Feature",
+                          "properties": {
+                              "code": p["code"], "name": p["name"], "group": "United States",
+                              "country": "United States", "release": "maps", "bbox": p["bbox"],
+                              "pbf": f"https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf",
+                          },
+                          "geometry": feature["geometry"],
+                      })
+                  write(out_path, features)
+                  return
+
+              starts, group = AREAS[area]
+              with open(index_path) as f:
+                  index = json.load(f)["features"]
+              by_id = {feature["properties"]["id"]: feature for feature in index}
+              children = {}
+              for feature in index:
+                  parent = feature["properties"].get("parent")
+                  if parent:
+                      children.setdefault(parent, []).append(feature["properties"]["id"])
+
+              # The countries: the ones listed, or every child of the continent.
+              first = list(starts) if isinstance(starts, list) else sorted(children.get(starts, []))
+              first = [i for i in first if i in by_id]
+
+              sizes = {}
+
+              def sizes_for(ids):
+                  todo = [i for i in ids if i not in sizes and by_id[i]["properties"].get("urls", {}).get("pbf")]
+                  with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                      for i, size in zip(todo, pool.map(lambda i: pbf_size(by_id[i]["properties"]["urls"]["pbf"]), todo)):
+                          sizes[i] = size
+
+              chosen = []
+
+              def visit(region_id, country):
+                  sizes_for([region_id])
+                  kids = sorted(children.get(region_id, []))
+                  if sizes.get(region_id, 0) > SPLIT_BYTES and kids:
+                      sizes_for(kids)
+                      for kid in kids:
+                          visit(kid, country)
+                  elif by_id[region_id]["properties"].get("urls", {}).get("pbf"):
+                      chosen.append((region_id, country))
+
+              for country_id in first:
+                  visit(country_id, by_id[country_id]["properties"]["name"])
+
+              # Geofabrik also offers combined regions (dach = Germany + Austria +
+              # Switzerland, sea = South-East Asia…) next to their parts. They repeat
+              # regions already chosen, are huge, and their directions can't be
+              # built: leave them out when at least two of their parts are listed.
+              COMBINED = {"dach", "alps", "britain-and-ireland", "great-britain", "sea",
+                          "south-africa-and-lesotho"}
+
+              def inside(inner, outer):
+                  w, s_, e, n = inner
+                  W, S, E, N = outer
+                  if W > E or w > e:
+                      return False
+                  return w >= W - 0.01 and e <= E + 0.01 and s_ >= S - 0.01 and n <= N + 0.01
+
+              combined = set()
+              for region_id, _ in chosen:
+                  if region_id not in COMBINED:
+                      continue
+                  outer = bbox(by_id[region_id]["geometry"])
+                  parts = [other for other, _ in chosen if other != region_id and other not in COMBINED
+                           and inside(bbox(by_id[other]["geometry"]), outer)]
+                  if len(parts) >= 2:
+                      combined.add(region_id)
+              if combined:
+                  print("Combined regions left out (their parts are listed): " + ", ".join(sorted(combined)))
+              chosen = [(region_id, country) for region_id, country in chosen if region_id not in combined]
+
+              features = []
+              for region_id, country in chosen:
+                  source = by_id[region_id]
+                  p = source["properties"]
+                  name = p["name"] if p["name"] == country else f"{p['name']}, {country}"
+                  features.append({
+                      "type": "Feature",
+                      "properties": {
+                          "code": code_for(region_id), "name": name, "group": group, "country": country,
+                          "release": f"maps-{area}", "bbox": bbox(source["geometry"]),
+                          "pbf": p["urls"]["pbf"], "osmBytes": sizes.get(region_id, 0),
+                      },
+                      "geometry": source["geometry"],
+                  })
+              write(out_path, features)
+              print(f"{area}: {len(features)} regions")
+              for f_ in features:
+                  print(f"  {f_['properties']['code']}: {f_['properties']['name']} ({f_['properties']['osmBytes'] // 1048576} MB)")
+
+
+          def write(path, features):
+              with open(path, "w") as f:
+                  json.dump({"type": "FeatureCollection", "features": features}, f, separators=(",", ":"))
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
+          cat > make_manifest.py <<'PY'
+          """Builds states.json (the list the FindMap app reads) from the files on
+          every maps release (maps = United States, maps-europe, …), and writes a
+          summary for the GitHub run page.
+
+          usage: make_manifest.py releases.json regions-dir states.json SUMMARY
+          """
+          import datetime
+          import glob
+          import json
+          import os
+          import sys
+
+
+          def main(releases_path, regions_dir, out_path, summary_path):
+              with open(releases_path) as f:
+                  releases = json.load(f)
+              # gh api --paginate --slurp gives a list of pages.
+              if releases and isinstance(releases[0], list):
+                  releases = [r for page in releases for r in page]
+
+              regions = {}
+              for path in sorted(glob.glob(os.path.join(regions_dir, "regions-*.geojson"))):
+                  with open(path) as f:
+                      for feature in json.load(f)["features"]:
+                          regions[feature["properties"]["code"]] = feature["properties"]
+
+              entries, leftovers = {}, []
+              for release in releases:
+                  tag = release.get("tag_name", "")
+                  if tag != "maps" and not tag.startswith("maps-"):
+                      continue
+                  routing, no_roads, search, own, gov = {}, set(), {}, {}, {}
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if name.endswith("-gov.pmtiles"):
+                          # Test map from US government data only. Label "20261228 v1".
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          gov[name[: -len("-gov.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": 1}
+                          continue
+                      if name.endswith("-fm.pmtiles"):
+                          # FindMap's own map. Label "20261228 v1": build, tile layout version.
+                          label = (asset.get("label") or "").split()
+                          build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                          version = int(label[1][1:]) if len(label) > 1 and label[1][1:].isdigit() else 1
+                          own[name[: -len("-fm.pmtiles")]] = {"bytes": asset["size"], "build": build, "version": version}
+                          continue
+                      if name.endswith("-routing.none"):
+                          # No roads in OpenStreetMap there: no directions needed.
+                          no_roads.add(name[: -len("-routing.none")])
+                          continue
+                      if name.endswith("-next.pmtiles") or name.endswith("-routing-next.deflate"):
+                          leftovers.append(name)
+                          continue
+                      if name.endswith("-search.deflate"):
+                          # Label "20261226 412345678": build, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 2 and label[1].isdigit():
+                              search[name[: -len("-search.deflate")]] = {
+                                  "bytes": asset["size"], "dbBytes": int(label[1]), "build": label[0],
+                              }
+                          continue
+                      if name.endswith("-routing.deflate"):
+                          # Label "20261201 v3.9.2 1534567890": build, Valhalla, unpacked size.
+                          label = (asset.get("label") or "").split()
+                          if len(label) >= 3 and label[2].isdigit():
+                              routing[name[: -len("-routing.deflate")]] = {
+                                  "bytes": asset["size"], "tarBytes": int(label[2]),
+                                  "build": label[0], "engine": label[1].lstrip("v"),
+                              }
+                  for asset in release.get("assets", []):
+                      name = asset["name"]
+                      if (not name.endswith(".pmtiles") or name.endswith("-next.pmtiles") or name.endswith("-fm.pmtiles")
+                              or name.endswith("-gov.pmtiles")):
+                          continue
+                      code = name[: -len(".pmtiles")]
+                      region = regions.get(code)
+                      if not region or region.get("release", "maps") != tag:
+                          continue
+                      # Label "20261201 z14": the build and the zoom.
+                      label = (asset.get("label") or "").split()
+                      build = label[0] if label else asset["updated_at"][:10].replace("-", "")
+                      zoom = int(label[1][1:]) if len(label) > 1 and label[1].startswith("z") else 14
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": asset["size"],
+                          "build": build, "maxzoom": zoom, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
+                      if code in own:
+                          entry["own"] = own[code]
+                      if code in gov:
+                          entry["gov"] = gov[code]
+                      entries[code] = entry
+                  # Regions with only FindMap's own map (no classic file made).
+                  for code, info in own.items():
+                      region = regions.get(code)
+                      if code in entries or not region or region.get("release", "maps") != tag:
+                          continue
+                      entry = {
+                          "code": code, "name": region["name"], "bytes": info["bytes"],
+                          "build": info["build"], "maxzoom": 14, "bbox": region["bbox"],
+                          "group": region.get("group", "United States"),
+                          "country": region.get("country", ""), "release": tag,
+                          "own": info, "noClassic": True,
+                      }
+                      if code in routing:
+                          entry["routing"] = routing[code]
+                      elif code in no_roads:
+                          entry["noRoads"] = True
+                      if code in search:
+                          entry["search"] = search[code]
+                      entries[code] = entry
+
+              states = sorted(entries.values(), key=lambda s: (s["group"] != "United States", s["group"], s["name"]))
+              manifest = {
+                  "updated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                  "source": "FindMap's own map, Protomaps basemap and Valhalla; map data © OpenStreetMap contributors (ODbL)",
+                  "states": states,
+              }
+              with open(out_path, "w") as f:
+                  json.dump(manifest, f, separators=(",", ":"))
+
+              total = sum((0 if s.get("noClassic") else s["bytes"]) + s.get("own", {}).get("bytes", 0)
+                          + s.get("routing", {}).get("bytes", 0) + s.get("search", {}).get("bytes", 0) for s in states)
+              lines = ["## Offline maps", "", f"{len(states)} regions, {total / 1e9:.1f} GB in all.", ""]
+              for group in sorted({s["group"] for s in states}):
+                  in_group = [s for s in states if s["group"] == group]
+                  with_directions = sum(1 for s in in_group if "routing" in s)
+                  with_search = sum(1 for s in in_group if "search" in s)
+                  with_own = sum(1 for s in in_group if "own" in s)
+                  lines.append(f"- **{group}**: {len(in_group)} regions, {with_directions} with directions, {with_search} with search, "
+                               f"{with_own} with the FindMap map")
+              missing = sorted(code for code, region in regions.items() if code not in entries)
+              if missing:
+                  lines += ["", f"**No map yet ({len(missing)}):** " + ", ".join(missing[:80]) + (" …" if len(missing) > 80 else "")]
+              no_directions = sorted(s["code"] for s in states if "routing" not in s and not s.get("noRoads"))
+              if no_directions:
+                  lines += ["", f"**No directions yet ({len(no_directions)}):** " + ", ".join(no_directions[:80]) + (" …" if len(no_directions) > 80 else "")]
+              no_search = sorted(s["code"] for s in states if "search" not in s)
+              if no_search and len(no_search) < len(states):
+                  lines += ["", f"**No search yet ({len(no_search)}):** " + ", ".join(no_search[:80]) + (" …" if len(no_search) > 80 else "")]
+              with_both = [s for s in states if "own" in s and not s.get("noClassic")]
+              if with_both:
+                  old = sum(s["bytes"] for s in with_both)
+                  new = sum(s["own"]["bytes"] for s in with_both)
+                  lines += ["", f"**FindMap maps vs classic** ({len(with_both)} regions with both): "
+                                f"{new / 1e9:.2f} GB vs {old / 1e9:.2f} GB ({100 * new / old:.0f}%)"]
+              no_own = sorted(s["code"] for s in states if "own" not in s)
+              if no_own and len(no_own) < len(states):
+                  lines += ["", f"**No FindMap map yet ({len(no_own)}):** " + ", ".join(no_own[:80]) + (" …" if len(no_own) > 80 else "")]
+              if leftovers:
+                  lines += ["", "**Unfinished uploads (run those regions again):** " + ", ".join(leftovers)]
+              text = "\n".join(lines) + "\n"
+              print(text)
+              if summary_path:
+                  with open(summary_path, "a") as f:
+                      f.write(text)
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:5])
+          PY
+          cat > fetch_tiger.py <<'PY'
+          """Downloads a state's Census TIGER/Line files (public domain) for GovMap:
+          roads, water, towns, landmarks, counties and the state outline.
+
+          usage: fetch_tiger.py STATE-FIPS out-folder
+          """
+          import io
+          import os
+          import struct
+          import sys
+          import time
+          import urllib.request
+          import zipfile
+
+          BASE = "https://www2.census.gov/geo/tiger"
+          UA = {"User-Agent": "FindMap map builder (GitHub Actions)"}
+
+
+          def get(url, tries=6):
+              for i in range(tries):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=300) as r:
+                          return r.read()
+                  except Exception as e:  # noqa: BLE001
+                      if getattr(e, "code", None) == 404:
+                          raise
+                      wait = 20 * (i + 1)
+                      print(f"  {url}: {e}; again in {wait} s", flush=True)
+                      time.sleep(wait)
+              raise RuntimeError(f"couldn't download {url}")
+
+
+          def year():
+              for y in (2026, 2025, 2024):
+                  try:
+                      urllib.request.urlopen(urllib.request.Request(f"{BASE}/TIGER{y}/ROADS/", headers=UA), timeout=60).close()
+                      return y
+                  except Exception:  # noqa: BLE001
+                      continue
+              raise RuntimeError("no TIGER/Line year found")
+
+
+          def unzip(data, folder):
+              os.makedirs(folder, exist_ok=True)
+              with zipfile.ZipFile(io.BytesIO(data)) as z:
+                  z.extractall(folder)
+
+
+          def dbf_rows(data):
+              """The records of a .dbf file (dBASE III), as dicts."""
+              count, header_len, record_len = struct.unpack("<xxxxIHH", data[:12])
+              fields = []
+              pos = 32
+              while data[pos] != 0x0D:
+                  name = data[pos:pos + 11].split(b"\0")[0].decode()
+                  length = data[pos + 16]
+                  fields.append((name, length))
+                  pos += 32
+              rows = []
+              for i in range(count):
+                  start = header_len + i * record_len + 1
+                  row, at = {}, start
+                  for name, length in fields:
+                      row[name] = data[at:at + length].decode("latin-1").strip()
+                      at += length
+                  rows.append(row)
+              return rows
+
+
+          def main(fips, out):
+              y = year()
+              print(f"TIGER/Line {y}", flush=True)
+              counties_zip = get(f"{BASE}/TIGER{y}/COUNTY/tl_{y}_us_county.zip")
+              unzip(counties_zip, f"{out}/county")
+              with zipfile.ZipFile(io.BytesIO(counties_zip)) as z:
+                  rows = dbf_rows(z.read(next(n for n in z.namelist() if n.endswith(".dbf"))))
+              counties = sorted(r["COUNTYFP"] for r in rows if r["STATEFP"] == fips)
+              print(f"{len(counties)} counties", flush=True)
+              unzip(get(f"{BASE}/TIGER{y}/STATE/tl_{y}_us_state.zip"), f"{out}/state")
+              for kind, folder in (("PLACE", "place"), ("AREALM", "arealm"), ("POINTLM", "pointlm")):
+                  try:
+                      unzip(get(f"{BASE}/TIGER{y}/{kind}/tl_{y}_{fips}_{folder}.zip"), f"{out}/{folder}")
+                  except Exception as e:  # noqa: BLE001
+                      print(f"  no {folder}: {e}", flush=True)
+              for county in counties:
+                  for kind, folder in (("ROADS", "roads"), ("AREAWATER", "areawater"), ("LINEARWATER", "linearwater")):
+                      try:
+                          unzip(get(f"{BASE}/TIGER{y}/{kind}/tl_{y}_{fips}{county}_{folder}.zip"), f"{out}/{folder}")
+                      except Exception as e:  # noqa: BLE001
+                          print(f"  {fips}{county} {folder}: {e}", flush=True)
+                  print(f"  county {county} done", flush=True)
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1], sys.argv[2])
+          PY
+          cat > fetch_nad.py <<'PY'
+          """Downloads a state's house numbers from the US DOT National Address
+          Database (public domain) as GeoJSON points ({"n": "1234"}) for GovMap.
+          Writes an empty file (and says so) when the state isn't in it or the
+          service can't be reached: the map is still made, without house numbers.
+
+          usage: fetch_nad.py STATE out.geojson [minutes]
+          """
+          import json
+          import sys
+          import time
+          import urllib.parse
+          import urllib.request
+
+          LAYER = ("https://services.arcgis.com/xOi1kZaI0eWDREZv/ArcGIS/rest/services/"
+                   "Address_Points_from_National_Address_Database_view/FeatureServer/0")
+          UA = {"User-Agent": "FindMap map builder (GitHub Actions)"}
+
+
+          def call(params, tries=6):
+              url = LAYER + ("/query?" if params.get("where") else "?") + urllib.parse.urlencode(params)
+              for i in range(tries):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=180) as r:
+                          data = json.load(r)
+                      if "error" in data:
+                          raise RuntimeError(data["error"])
+                      return data
+                  except Exception as e:  # noqa: BLE001
+                      wait = 15 * (i + 1)
+                      print(f"  {e}; again in {wait} s", flush=True)
+                      time.sleep(wait)
+              raise RuntimeError("the address service didn't answer")
+
+
+          def main(state, out, minutes="80"):
+              deadline = time.time() + float(minutes) * 60
+              written = 0
+              with open(out, "w") as f:
+                  f.write('{"type":"FeatureCollection","features":[\n')
+                  try:
+                      info = call({"f": "json"})
+                      fields = {fl["name"].lower(): fl["name"] for fl in info.get("fields", [])}
+                      state_field = fields.get("state") or fields.get("st")
+                      number_field = fields.get("addno_full") or fields.get("add_number")
+                      oid = info.get("objectIdField") or fields.get("objectid") or "OBJECTID"
+                      page = min(int(info.get("maxRecordCount") or 2000), 5000)
+                      if not state_field or not number_field:
+                          raise RuntimeError(f"unexpected fields: {sorted(fields)[:30]}")
+                      where = f"{state_field}='{state}'"
+                      total = call({"where": where, "returnCountOnly": "true", "f": "json"}).get("count", 0)
+                      print(f"{total:,} addresses in {state}", flush=True)
+                      last = -1
+                      first = True
+                      while time.time() < deadline:
+                          data = call({
+                              "where": f"{where} AND {oid} > {last}", "outFields": f"{number_field},{oid}",
+                              "orderByFields": oid, "resultRecordCount": page, "returnGeometry": "true",
+                              "outSR": "4326", "f": "json",
+                          })
+                          rows = data.get("features", [])
+                          if not rows:
+                              break
+                          for row in rows:
+                              g, a = row.get("geometry") or {}, row.get("attributes") or {}
+                              last = max(last, int(a.get(oid, last)))
+                              n = a.get(number_field)
+                              if n is None or "x" not in g:
+                                  continue
+                              f.write(("" if first else ",\n") + json.dumps(
+                                  {"type": "Feature", "geometry": {"type": "Point", "coordinates": [round(g["x"], 6), round(g["y"], 6)]},
+                                   "properties": {"n": str(n).strip()}}, separators=(",", ":")))
+                              first = False
+                              written += 1
+                          if written and written % 100000 < page:
+                              print(f"  {written:,} of {total:,}", flush=True)
+                      if time.time() >= deadline:
+                          print(f"Stopped at the time limit with {written:,} addresses", flush=True)
+                  except Exception as e:  # noqa: BLE001
+                      print(f"::warning::House numbers not downloaded ({e}); the map is made without them", flush=True)
+                  f.write("\n]}\n")
+              print(f"{written:,} house numbers written", flush=True)
+
+
+          if __name__ == "__main__":
+              main(*sys.argv[1:4])
+          PY
+          mkdir -p fmtiles/com/findmap/tiles
+          cat > fmtiles/com/findmap/tiles/GovMap.java <<'JAVA'
+          package com.findmap.tiles;
+
+          import com.onthegomap.planetiler.FeatureCollector;
+          import com.onthegomap.planetiler.FeatureMerge;
+          import com.onthegomap.planetiler.Planetiler;
+          import com.onthegomap.planetiler.Profile;
+          import com.onthegomap.planetiler.VectorTile;
+          import com.onthegomap.planetiler.config.Arguments;
+          import com.onthegomap.planetiler.geo.GeometryException;
+          import com.onthegomap.planetiler.reader.SourceFeature;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /**
+           * A test map made only from US government data (public domain, no credit
+           * needed): Census Bureau TIGER/Line roads, water, towns, counties and
+           * landmarks, and US DOT National Address Database house numbers.
+           *
+           * Same layers and fields as FindMapTiles, so FindMap's own design draws it.
+           * What government data doesn't have: businesses, one-way streets, turn
+           * rules, entrances, gates and most buildings.
+           */
+          public class GovMap implements Profile {
+
+            private final String stateFips;
+
+            GovMap(String stateFips) {
+              this.stateFips = stateFips;
+            }
+
+            private static String str(SourceFeature f, String key) {
+              Object v = f.getTag(key);
+              if (v == null) v = f.getTag(key.toLowerCase());
+              return v == null || v.toString().isBlank() ? null : v.toString().strip();
+            }
+
+            private static double num(SourceFeature f, String key) {
+              Object v = f.getTag(key);
+              if (v instanceof Number n) return n.doubleValue();
+              try { return v == null ? 0 : Double.parseDouble(v.toString().strip()); } catch (NumberFormatException e) { return 0; }
+            }
+
+            /** "I- 10" → "I 10", "US Hwy 60" → "US 60", "State Rte 87" → "AZ 87". */
+            private String ref(String fullName, String routeType) {
+              if (fullName == null) return null;
+              var m = java.util.regex.Pattern.compile("(\\d+[A-Z]?)").matcher(fullName);
+              if (!m.find()) return null;
+              String number = m.group(1);
+              return switch (routeType == null ? "" : routeType) {
+                case "I" -> "I " + number;
+                case "U" -> "US " + number;
+                case "S" -> STATE_ABBREVIATION.getOrDefault(stateFips, "SR") + " " + number;
+                default -> null;
+              };
+            }
+
+            private static final java.util.Map<String, String> STATE_ABBREVIATION = java.util.Map.of(
+              "04", "AZ", "06", "CA", "32", "NV", "49", "UT", "35", "NM", "10", "DE", "48", "TX");
+
+            @Override
+            public void processFeature(SourceFeature f, FeatureCollector out) {
+              switch (f.getSource()) {
+                case "county" -> {
+                  // The state's land (the counties, together).
+                  if (stateFips.equals(str(f, "STATEFP"))) {
+                    out.polygon("earth").setZoomRange(0, 14).setMinPixelSize(0).setPixelToleranceBelowZoom(13, 0.25).setBufferPixels(4);
+                  }
+                }
+                case "state" -> {
+                  if (stateFips.equals(str(f, "STATEFP"))) {
+                    try {
+                      out.geometry("border", f.worldGeometry().getBoundary()).setAttr("lvl", 4).setZoomRange(0, 14).setMinPixelSize(0);
+                    } catch (GeometryException e) {
+                      // no state line: fine
+                    }
+                  }
+                }
+                case "roads" -> roads(f, out);
+                case "areawater" -> {
+                  String mtfcc = str(f, "MTFCC");
+                  String c = mtfcc != null && (mtfcc.startsWith("H32") || mtfcc.equals("H3010")) ? "river" : "lake";
+                  int min = Math.max(8, Math.min(14, 14 - (int) Math.floor(Math.log10(Math.max(1, num(f, "AWATER"))) * 1.3) + 4));
+                  out.polygon("water").setAttr("c", c).setZoomRange(min, 14).setMinPixelSize(2).setBufferPixels(4);
+                  String name = str(f, "FULLNAME");
+                  if (name != null) out.pointOnSurface("label").setAttr("c", "water").setAttr("name", name)
+                    .setZoomRange(Math.max(min + 2, 11), 14).setPointLabelGridSizeAndLimit(13, 64, 2).setBufferPixels(32);
+                }
+                case "linearwater" -> {
+                  String mtfcc = str(f, "MTFCC");
+                  String c = "H3020".equals(mtfcc) ? "canal" : "stream";
+                  out.line("waterway").setAttr("c", c).setAttrWithMinzoom("name", str(f, "FULLNAME"), 13)
+                    .setZoomRange(c.equals("canal") ? 11 : 13, 14).setMinPixelSize(0).setBufferPixels(4);
+                }
+                case "place" -> {
+                  String name = str(f, "NAME");
+                  if (name == null) return;
+                  double land = num(f, "ALAND");      // square meters
+                  boolean town = "C1".equals(str(f, "CLASSFP")) || String.valueOf(str(f, "CLASSFP")).startsWith("C");
+                  String c = land > 300e6 ? "city" : land > 20e6 ? "town" : "village";
+                  int min = switch (c) { case "city" -> 8; case "town" -> 9; default -> 11; };
+                  if (!town) min = Math.max(min, 11);   // census-designated places
+                  int rank = switch (c) { case "city" -> 3; case "town" -> 4; default -> 5; };
+                  double lat = num(f, "INTPTLAT"), lon = num(f, "INTPTLON");
+                  var point = lat != 0 && lon != 0
+                    ? out.geometry("place", com.onthegomap.planetiler.geo.GeoUtils.point(
+                        com.onthegomap.planetiler.geo.GeoUtils.getWorldX(lon), com.onthegomap.planetiler.geo.GeoUtils.getWorldY(lat)))
+                    : out.pointOnSurface("place");
+                  point.setAttr("c", c).setAttr("name", name).setAttr("r", rank).setZoomRange(min, 14)
+                    .setSortKey(rank * 100 - (int) Math.min(99, land / 20e6)).setPointLabelGridSizeAndLimit(12, 64, 6).setBufferPixels(64);
+                  if (town) out.polygon("land").setAttr("c", "residential").setZoomRange(8, 12).setMinPixelSize(4).setBufferPixels(4);
+                }
+                case "arealm" -> {
+                  String mtfcc = str(f, "MTFCC");
+                  if (mtfcc == null) return;
+                  String c = landmark(mtfcc);
+                  if (c == null) return;
+                  int min = c.equals("park") ? 9 : c.equals("airport") ? 9 : 12;
+                  out.polygon("land").setAttr("c", c).setZoomRange(min, 14).setMinPixelSize(3).setBufferPixels(4);
+                  String name = str(f, "FULLNAME");
+                  if (name != null) out.pointOnSurface("label").setAttr("c", c).setAttr("name", name)
+                    .setZoomRange(Math.max(min + 2, 12), 14).setPointLabelGridSizeAndLimit(13, 64, 2).setBufferPixels(32);
+                }
+                case "pointlm" -> {
+                  String mtfcc = str(f, "MTFCC");
+                  String name = str(f, "FULLNAME");
+                  if (mtfcc == null || name == null) return;
+                  String c = switch (mtfcc) {
+                    case "K1231" -> "hospital";
+                    case "K2540" -> "university";
+                    case "K2543" -> "school";
+                    case "K2451" -> "airport";
+                    case "K3544" -> "worship";
+                    case "K2582" -> null;
+                    case "C3022" -> "peak";
+                    default -> null;
+                  };
+                  if (c == null) return;
+                  out.point("poi").setAttr("c", c).setAttr("name", name).setZoomRange(c.equals("peak") ? 11 : 14, 14).setBufferPixels(32);
+                }
+                case "addresses" -> {
+                  String n = str(f, "n");
+                  if (n != null) out.point("addr").setAttr("n", n).setZoomRange(14, 14).setBufferPixels(8);
+                }
+                default -> {}
+              }
+            }
+
+            private static String landmark(String mtfcc) {
+              if (mtfcc.startsWith("K218") || mtfcc.startsWith("K219") || mtfcc.equals("K2561")) return "park";
+              return switch (mtfcc) {
+                case "K2451", "K2452", "K2456", "K2457" -> "airport";
+                case "K2582" -> "cemetery";
+                case "K2540", "K2543", "K2544" -> "school";
+                case "K1231" -> "hospital";
+                case "K2110" -> "industrial";
+                case "K2167", "K2165" -> "commercial";
+                default -> null;
+              };
+            }
+
+            /** TIGER road classes (MTFCC) to FindMap's. */
+            private void roads(SourceFeature f, FeatureCollector out) {
+              String mtfcc = str(f, "MTFCC");
+              if (mtfcc == null) return;
+              String name = str(f, "FULLNAME");
+              String type = str(f, "RTTYP");
+              String c;
+              String svc = null;
+              boolean link = false;
+              boolean isPrivate = false;
+              int min;
+              switch (mtfcc) {
+                case "S1100" -> { c = "motorway"; min = 5; }
+                case "S1200" -> {
+                  c = "U".equals(type) ? "trunk" : "S".equals(type) ? "primary" : "secondary";
+                  min = c.equals("secondary") ? 9 : 7;
+                }
+                case "S1400" -> { c = "minor"; min = 12; }
+                case "S1500" -> { c = "minor"; svc = "track"; min = 13; }
+                case "S1630" -> { c = "motorway"; link = true; min = 11; }
+                case "S1640" -> { c = "service"; min = 13; }
+                case "S1730" -> { c = "service"; svc = "alley"; min = 14; }
+                case "S1740" -> { c = "service"; isPrivate = true; min = 14; }
+                case "S1780" -> { c = "service"; svc = "parking_aisle"; min = 14; }
+                case "S1710", "S1720", "S1820", "S1830" -> { c = "path"; min = 14; if (mtfcc.equals("S1720")) svc = "steps"; }
+                default -> { return; }
+              }
+              var road = out.line("road").setAttr("c", c).setZoomRange(min, 14).setMinPixelSize(0)
+                .setPixelToleranceBelowZoom(13, 0.3).setBufferPixels(8);
+              if (link) road.setAttr("link", 1);
+              if (svc != null) road.setAttr("svc", svc);
+              if (isPrivate) road.setAttrWithMinzoom("private", 1, 14);
+              int nameZoom = switch (c) { case "motorway", "trunk", "primary" -> 10; case "secondary" -> 12; case "minor" -> 13; default -> 14; };
+              String ref = ref(name, type);
+              // "I- 10", "US Hwy 60": the sign shows it; no name along the road too.
+              boolean nameIsRoute = ref != null && name != null && name.matches("(?i)^(I-?|US Hwy|State (Rte|Hwy|Route)|SR|Hwy).*");
+              if (!link && !nameIsRoute) road.setAttrWithMinzoom("name", name, nameZoom);
+              if (ref != null && !link) {
+                road.setAttrWithMinzoom("ref", ref, 7);
+                if ("I".equals(type)) road.setAttrWithMinzoom("net", "i", 7);
+                else if ("U".equals(type)) road.setAttrWithMinzoom("net", "us", 7);
+              }
+              int rank = switch (c) { case "motorway" -> 9; case "trunk" -> 8; case "primary" -> 7; case "secondary" -> 6; case "minor" -> 4;
+                case "service" -> 3; default -> 2; };
+              road.setSortKey(rank + (link ? -1 : 0));
+            }
+
+            @Override
+            public List<VectorTile.Feature> postProcessLayerFeatures(String layer, int zoom, List<VectorTile.Feature> items)
+              throws GeometryException {
+              List<VectorTile.Feature> merged = switch (layer) {
+                case "road", "waterway", "border" -> FeatureMerge.mergeLineStrings(items, zoom >= 14 ? 0 : 0.5, zoom >= 14 ? 0.0625 : 0.2, 8);
+                case "earth", "water", "land" -> zoom >= 14 ? FeatureMerge.mergeOverlappingPolygons(items, 0)
+                  : FeatureMerge.mergeNearbyPolygons(items, 2, 2, 0.25, 0.25);
+                default -> items;
+              };
+              List<VectorTile.Feature> result = new ArrayList<>(merged.size());
+              for (var f : merged) result.add(f.id() == 0 ? f : f.copyWithIdAndGeometry(0, f.geometry()));
+              return result;
+            }
+
+            @Override
+            public String name() {
+              return "FindMap (US government data test)";
+            }
+
+            @Override
+            public String version() {
+              return "1";
+            }
+
+            @Override
+            public String attribution() {
+              return "US Census Bureau TIGER/Line, US DOT National Address Database";
+            }
+
+            /**
+             * java -cp planetiler.jar:findmap-tiles.jar com.findmap.tiles.GovMap --fips=04 --data=gov \
+             *   --bounds=-114.82,31.33,-109.04,37.01 --output=AZ-gov.pmtiles
+             * gov/ has roads/*.shp, areawater/*.shp, linearwater/*.shp, place/*.shp, arealm/*.shp,
+             * pointlm/*.shp, county/*.shp, state/*.shp and addresses.geojson (optional).
+             */
+            public static void main(String[] args) throws Exception {
+              Arguments a = Arguments.fromArgsOrConfigFile(args).orElse(Arguments.of("minzoom", "8", "maxzoom", "14"));
+              String fips = a.getString("fips", "the state's FIPS code", "04");
+              Path data = Path.of(a.getString("data", "folder with the government files", "gov"));
+              var p = Planetiler.create(a).setProfile(new GovMap(fips));
+              for (String kind : List.of("county", "state", "roads", "areawater", "linearwater", "place", "arealm", "pointlm")) {
+                Path folder = data.resolve(kind);
+                if (Files.isDirectory(folder)) p.addShapefileGlobSource(kind, folder, "*.shp");
+              }
+              Path addresses = data.resolve("addresses.geojson");
+              if (Files.exists(addresses)) p.addGeoJsonSource("addresses", addresses);
+              p.overwriteOutput(Path.of(a.getString("output", "output file", "data/gov.pmtiles"))).run();
+            }
+          }
+          JAVA
+          cat > retry.sh <<'SH'
+          # retry CMD…: runs a gh command again when GitHub says its request
+          # limit is reached (1,000 an hour for this repo's jobs), waiting longer
+          # each time (about 50 min in all).
+          retry() {
+            for wait in 60 180 300 600 900 900; do
+              if out=$("$@" 2>&1); then
+                [ -n "$out" ] && echo "$out"
+                return 0
+              fi
+              echo "$out" >&2
+              case "$out" in
+                *"rate limit"*|*"secondary rate"*|*"HTTP 5"*|*"timeout"*|*"connection reset"*)
+                  echo "GitHub is busy or the request limit is reached: waiting $wait s" >&2; sleep "$wait" ;;
+                *) return 1 ;;
+              esac
+            done
+            return 1
+          }
+          SH
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Pick the state
+        run: |
+          STATE=$(echo "$STATE" | tr 'a-z' 'A-Z' | tr -d ' ')
+          fips=$(python3 -I - "$STATE" <<'PY'
+          import sys
+          codes = dict(AL="01", AK="02", AZ="04", AR="05", CA="06", CO="08", CT="09", DE="10", DC="11", FL="12", GA="13",
+                       HI="15", ID="16", IL="17", IN="18", IA="19", KS="20", KY="21", LA="22", ME="23", MD="24", MA="25",
+                       MI="26", MN="27", MS="28", MO="29", MT="30", NE="31", NV="32", NH="33", NJ="34", NM="35", NY="36",
+                       NC="37", ND="38", OH="39", OK="40", OR="41", PA="42", RI="44", SC="45", SD="46", TN="47", TX="48",
+                       UT="49", VT="50", VA="51", WA="53", WV="54", WI="55", WY="56", PR="72")
+          print(codes.get(sys.argv[1], ""))
+          PY
+          )
+          if [ -z "$fips" ]; then
+            echo "::error::$STATE isn't a US state code"
+            exit 1
+          fi
+          echo "STATE=$STATE" >> "$GITHUB_ENV"
+          echo "FIPS=$fips" >> "$GITHUB_ENV"
+          echo "BUILD=$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+          # The state's outline and box, from the region list.
+          python3 -I select_regions.py us - states.geojson regions-us.geojson
+          python3 -I - regions-us.geojson "$STATE" region.poly <<'PY'
+          import json, sys
+          src, code, out = sys.argv[1:4]
+          feature = next(f for f in json.load(open(src))["features"] if f["properties"]["code"] == code)
+          w, s, e, n = feature["properties"]["bbox"]
+          print(f"{w},{s},{e},{n}", file=open("bounds.txt", "w"))
+          geom = feature["geometry"]
+          polys = [geom["coordinates"]] if geom["type"] == "Polygon" else geom["coordinates"]
+          with open(out, "w") as f:
+              f.write(code + "\n")
+              k = 0
+              for poly in polys:
+                  for i, ring in enumerate(poly):
+                      k += 1
+                      f.write(("!" if i else "") + str(k) + "\n")
+                      for x, y in ring:
+                          f.write(f"   {x:.7f}   {y:.7f}\n")
+                      f.write("END\n")
+              f.write("END\n")
+          PY
+          echo "$STATE (FIPS $fips), box $(cat bounds.txt)"
+
+      - name: Download the Census files
+        run: python3 -I fetch_tiger.py "$FIPS" gov
+
+      - name: Download the house numbers
+        run: python3 -I fetch_nad.py "$STATE" gov/addresses.geojson 90
+
+      - name: Build the map
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o planetiler.jar "$PLANETILER"
+          mkdir -p fmbuild
+          javac -nowarn -sourcepath fmtiles -cp planetiler.jar -d fmbuild fmtiles/com/findmap/tiles/GovMap.java
+          jar cf findmap-tiles.jar -C fmbuild .
+          mem=$(awk '/MemTotal/ {print int($2 / 1024 * 0.7)}' /proc/meminfo)
+          java -Xmx${mem}m --enable-native-access=ALL-UNNAMED -cp planetiler.jar:findmap-tiles.jar \
+            com.findmap.tiles.GovMap --fips="$FIPS" --data=gov \
+            --bounds="$(cat bounds.txt)" --polygon=region.poly --minzoom=8 --maxzoom=14 \
+            --output="$STATE-gov.pmtiles" --tmpdir=planetiler-tmp --force
+          size=$(stat -c %s "$STATE-gov.pmtiles")
+          echo "$STATE government map: $((size / 1048576)) MB" | tee -a "$GITHUB_STEP_SUMMARY"
+          for kind in roads areawater linearwater; do
+            echo "- $kind files: $(ls gov/$kind/*.shp 2>/dev/null | wc -l)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          echo "- house numbers: $(grep -o '"n":' gov/addresses.geojson | wc -l)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the map
+        run: |
+          . ./retry.sh
+          retry gh release upload "$LIST_TAG" "$STATE-gov.pmtiles#$BUILD v1" -R "$REPO" --clobber
+          echo "$STATE-gov.pmtiles uploaded"
+
+      - name: Write the list for the app
+        run: |
+          . ./retry.sh
+          mkdir -p regions
+          retry gh release download "$LIST_TAG" -R "$REPO" -p 'regions-*.geojson' -D regions --clobber || true
+          # The US list always comes from states.geojson in the repo.
+          python3 -I select_regions.py us - states.geojson regions/regions-us.geojson
+          retry gh api "repos/$REPO/releases?per_page=100" --paginate --slurp > releases.json
+          python3 -I make_manifest.py releases.json regions states.json "$GITHUB_STEP_SUMMARY"
+          retry gh release upload "$LIST_TAG" states.json -R "$REPO" --clobber
