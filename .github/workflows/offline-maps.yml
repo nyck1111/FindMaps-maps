@@ -372,6 +372,9 @@ jobs:
             addresses(street, number, lat, lon)                house numbers
             places(id, name, kind, address, city, lat, lon, rank)
             places_fts(terms)                                  docid = places.id
+            street_points(street, lat, lon, class)             points every ~40 m along
+                                                               each street (road names,
+                                                               nearest address)
             meta(key, value)
           lat/lon are degrees × 1,000,000. "terms" are the words to search,
           written the way search() in the app writes what's typed (terms() below
@@ -386,7 +389,7 @@ jobs:
 
           import osmium
 
-          VERSION = "1"
+          VERSION = "2"
 
           # Street words written short, both here and in the app, so "W Main St"
           # finds "West Main Street".
@@ -437,6 +440,47 @@ jobs:
               "hamlet": 5, "neighbourhood": 6, "locality": 7, "island": 6, "isolated_dwelling": 8,
           }
           CITY_KINDS = {"city", "town", "village"}
+          # Road class for the app (default speed limits): 1 freeway … 9 track.
+          ROAD_CLASS = {
+              "motorway": 1, "motorway_link": 1, "trunk": 2, "trunk_link": 2,
+              "primary": 3, "primary_link": 3, "secondary": 4, "secondary_link": 4,
+              "tertiary": 5, "tertiary_link": 5, "unclassified": 6,
+              "residential": 7, "living_street": 7, "service": 8, "track": 9,
+          }
+
+
+          def ref_name(ref):
+              """"I 10;US 60" → "I-10" (OpenStreetMap writes route numbers with a space)."""
+              first = ref.split(";")[0].strip()
+              return re.sub(r"^([A-Za-z]{1,3}) (\d+[A-Za-z]?)$", r"\1-\2", first)
+
+
+          def meters_between(a, b):
+              dy = (b[0] - a[0]) * 111_320
+              dx = (b[1] - a[1]) * 111_320 * math.cos(math.radians(a[0]))
+              return math.hypot(dx, dy)
+
+
+          def points_along(way, every=40.0):
+              """The way's shape as points about `every` meters apart."""
+              nodes = [(n.location.lat, n.location.lon) for n in way.nodes if n.location.valid()]
+              if not nodes:
+                  return []
+              out = [nodes[0]]
+              last = nodes[0]
+              for a, b in zip(nodes, nodes[1:]):
+                  length = meters_between(a, b)
+                  if length > every * 2:
+                      steps = int(length // every)
+                      for i in range(1, steps):
+                          t = i / steps
+                          p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                          out.append(p)
+                          last = p
+                  if meters_between(last, b) >= every or b == nodes[-1]:
+                      out.append(b)
+                      last = b
+              return out
           KIND_KEYS = ["amenity", "shop", "tourism", "leisure", "office", "craft", "healthcare",
                        "historic", "aeroway", "railway", "public_transport", "man_made", "building", "landuse"]
 
@@ -576,7 +620,14 @@ jobs:
                                          PRIMARY KEY(street, number)) WITHOUT ROWID;
                   CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, address TEXT,
                                       city TEXT, lat INTEGER NOT NULL, lon INTEGER NOT NULL, rank INTEGER NOT NULL);
+                  CREATE TABLE street_points(street INTEGER NOT NULL, lat INTEGER NOT NULL, lon INTEGER NOT NULL,
+                                             class INTEGER NOT NULL);
               """)
+              point_rows = []
+
+              def flush_points():
+                  db.executemany("INSERT INTO street_points VALUES (?,?,?,?)", point_rows)
+                  point_rows.clear()
 
               # Streets: one row per street name and town; every piece of street
               # in a ~5 km grid, so an address finds its street nearby.
@@ -616,12 +667,18 @@ jobs:
 
                   highway = tags.get("highway")
                   name = tags.get("name") or ""
-                  if obj.is_way() and highway and name and highway not in SKIP_HIGHWAY_STREETS:
+                  road = name or (ref_name(tags["ref"]) if tags.get("ref") else "")
+                  if obj.is_way() and highway and road and highway not in SKIP_HIGHWAY_STREETS:
                       mid = middle(obj)
                       if mid:
                           city = town_near(*mid)
-                          sid = street_id(name, city, *mid)
-                          street_grid.add(mid[0], mid[1], (terms(name), sid))
+                          sid = street_id(road, city, *mid)
+                          street_grid.add(mid[0], mid[1], (terms(road), sid))
+                          cls = ROAD_CLASS.get(highway, 9)
+                          for lat, lon in points_along(obj):
+                              point_rows.append((sid, e6(lat), e6(lon), cls))
+                          if len(point_rows) >= 200_000:
+                              flush_points()
                       continue
 
                   number = tags.get("addr:housenumber")
@@ -654,6 +711,7 @@ jobs:
                   extra = " ".join(filter(None, [tags.get("brand"), tags.get("cuisine", "").replace(";", " "), words]))
                   places.append((shown, kind, address, city, point[0], point[1], 10, extra))
 
+              flush_points()
               print(f"read {count:,} objects in {time.time() - started:.0f} s", flush=True)
 
               # Addresses onto streets: the same street name within ~10 km, or a new
@@ -693,13 +751,15 @@ jobs:
               db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
                              ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
                               for pid, name, kind, address, city, _, _, _, extra in place_rows))
-              # Places in a box (the businesses at a spot).
+              # Places in a box (the businesses at a spot), streets near a spot.
               db.execute("CREATE INDEX places_lat ON places(lat)")
+              db.execute("CREATE INDEX street_points_lat ON street_points(lat)")
               db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
               db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
               db.executemany("INSERT INTO meta VALUES (?, ?)", [
                   ("version", VERSION), ("build", build),
                   ("streets", str(len(street_rows))), ("addresses", str(len(addresses))), ("places", str(len(place_rows))),
+                  ("street_points", str(db.execute("SELECT count(*) FROM street_points").fetchone()[0])),
               ])
               db.commit()
               db.execute("VACUUM")
@@ -1173,6 +1233,9 @@ jobs:
             addresses(street, number, lat, lon)                house numbers
             places(id, name, kind, address, city, lat, lon, rank)
             places_fts(terms)                                  docid = places.id
+            street_points(street, lat, lon, class)             points every ~40 m along
+                                                               each street (road names,
+                                                               nearest address)
             meta(key, value)
           lat/lon are degrees × 1,000,000. "terms" are the words to search,
           written the way search() in the app writes what's typed (terms() below
@@ -1187,7 +1250,7 @@ jobs:
 
           import osmium
 
-          VERSION = "1"
+          VERSION = "2"
 
           # Street words written short, both here and in the app, so "W Main St"
           # finds "West Main Street".
@@ -1238,6 +1301,47 @@ jobs:
               "hamlet": 5, "neighbourhood": 6, "locality": 7, "island": 6, "isolated_dwelling": 8,
           }
           CITY_KINDS = {"city", "town", "village"}
+          # Road class for the app (default speed limits): 1 freeway … 9 track.
+          ROAD_CLASS = {
+              "motorway": 1, "motorway_link": 1, "trunk": 2, "trunk_link": 2,
+              "primary": 3, "primary_link": 3, "secondary": 4, "secondary_link": 4,
+              "tertiary": 5, "tertiary_link": 5, "unclassified": 6,
+              "residential": 7, "living_street": 7, "service": 8, "track": 9,
+          }
+
+
+          def ref_name(ref):
+              """"I 10;US 60" → "I-10" (OpenStreetMap writes route numbers with a space)."""
+              first = ref.split(";")[0].strip()
+              return re.sub(r"^([A-Za-z]{1,3}) (\d+[A-Za-z]?)$", r"\1-\2", first)
+
+
+          def meters_between(a, b):
+              dy = (b[0] - a[0]) * 111_320
+              dx = (b[1] - a[1]) * 111_320 * math.cos(math.radians(a[0]))
+              return math.hypot(dx, dy)
+
+
+          def points_along(way, every=40.0):
+              """The way's shape as points about `every` meters apart."""
+              nodes = [(n.location.lat, n.location.lon) for n in way.nodes if n.location.valid()]
+              if not nodes:
+                  return []
+              out = [nodes[0]]
+              last = nodes[0]
+              for a, b in zip(nodes, nodes[1:]):
+                  length = meters_between(a, b)
+                  if length > every * 2:
+                      steps = int(length // every)
+                      for i in range(1, steps):
+                          t = i / steps
+                          p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                          out.append(p)
+                          last = p
+                  if meters_between(last, b) >= every or b == nodes[-1]:
+                      out.append(b)
+                      last = b
+              return out
           KIND_KEYS = ["amenity", "shop", "tourism", "leisure", "office", "craft", "healthcare",
                        "historic", "aeroway", "railway", "public_transport", "man_made", "building", "landuse"]
 
@@ -1377,7 +1481,14 @@ jobs:
                                          PRIMARY KEY(street, number)) WITHOUT ROWID;
                   CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, address TEXT,
                                       city TEXT, lat INTEGER NOT NULL, lon INTEGER NOT NULL, rank INTEGER NOT NULL);
+                  CREATE TABLE street_points(street INTEGER NOT NULL, lat INTEGER NOT NULL, lon INTEGER NOT NULL,
+                                             class INTEGER NOT NULL);
               """)
+              point_rows = []
+
+              def flush_points():
+                  db.executemany("INSERT INTO street_points VALUES (?,?,?,?)", point_rows)
+                  point_rows.clear()
 
               # Streets: one row per street name and town; every piece of street
               # in a ~5 km grid, so an address finds its street nearby.
@@ -1417,12 +1528,18 @@ jobs:
 
                   highway = tags.get("highway")
                   name = tags.get("name") or ""
-                  if obj.is_way() and highway and name and highway not in SKIP_HIGHWAY_STREETS:
+                  road = name or (ref_name(tags["ref"]) if tags.get("ref") else "")
+                  if obj.is_way() and highway and road and highway not in SKIP_HIGHWAY_STREETS:
                       mid = middle(obj)
                       if mid:
                           city = town_near(*mid)
-                          sid = street_id(name, city, *mid)
-                          street_grid.add(mid[0], mid[1], (terms(name), sid))
+                          sid = street_id(road, city, *mid)
+                          street_grid.add(mid[0], mid[1], (terms(road), sid))
+                          cls = ROAD_CLASS.get(highway, 9)
+                          for lat, lon in points_along(obj):
+                              point_rows.append((sid, e6(lat), e6(lon), cls))
+                          if len(point_rows) >= 200_000:
+                              flush_points()
                       continue
 
                   number = tags.get("addr:housenumber")
@@ -1455,6 +1572,7 @@ jobs:
                   extra = " ".join(filter(None, [tags.get("brand"), tags.get("cuisine", "").replace(";", " "), words]))
                   places.append((shown, kind, address, city, point[0], point[1], 10, extra))
 
+              flush_points()
               print(f"read {count:,} objects in {time.time() - started:.0f} s", flush=True)
 
               # Addresses onto streets: the same street name within ~10 km, or a new
@@ -1494,13 +1612,15 @@ jobs:
               db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
                              ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
                               for pid, name, kind, address, city, _, _, _, extra in place_rows))
-              # Places in a box (the businesses at a spot).
+              # Places in a box (the businesses at a spot), streets near a spot.
               db.execute("CREATE INDEX places_lat ON places(lat)")
+              db.execute("CREATE INDEX street_points_lat ON street_points(lat)")
               db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
               db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
               db.executemany("INSERT INTO meta VALUES (?, ?)", [
                   ("version", VERSION), ("build", build),
                   ("streets", str(len(street_rows))), ("addresses", str(len(addresses))), ("places", str(len(place_rows))),
+                  ("street_points", str(db.execute("SELECT count(*) FROM street_points").fetchone()[0])),
               ])
               db.commit()
               db.execute("VACUUM")
@@ -1916,6 +2036,9 @@ jobs:
             addresses(street, number, lat, lon)                house numbers
             places(id, name, kind, address, city, lat, lon, rank)
             places_fts(terms)                                  docid = places.id
+            street_points(street, lat, lon, class)             points every ~40 m along
+                                                               each street (road names,
+                                                               nearest address)
             meta(key, value)
           lat/lon are degrees × 1,000,000. "terms" are the words to search,
           written the way search() in the app writes what's typed (terms() below
@@ -1930,7 +2053,7 @@ jobs:
 
           import osmium
 
-          VERSION = "1"
+          VERSION = "2"
 
           # Street words written short, both here and in the app, so "W Main St"
           # finds "West Main Street".
@@ -1981,6 +2104,47 @@ jobs:
               "hamlet": 5, "neighbourhood": 6, "locality": 7, "island": 6, "isolated_dwelling": 8,
           }
           CITY_KINDS = {"city", "town", "village"}
+          # Road class for the app (default speed limits): 1 freeway … 9 track.
+          ROAD_CLASS = {
+              "motorway": 1, "motorway_link": 1, "trunk": 2, "trunk_link": 2,
+              "primary": 3, "primary_link": 3, "secondary": 4, "secondary_link": 4,
+              "tertiary": 5, "tertiary_link": 5, "unclassified": 6,
+              "residential": 7, "living_street": 7, "service": 8, "track": 9,
+          }
+
+
+          def ref_name(ref):
+              """"I 10;US 60" → "I-10" (OpenStreetMap writes route numbers with a space)."""
+              first = ref.split(";")[0].strip()
+              return re.sub(r"^([A-Za-z]{1,3}) (\d+[A-Za-z]?)$", r"\1-\2", first)
+
+
+          def meters_between(a, b):
+              dy = (b[0] - a[0]) * 111_320
+              dx = (b[1] - a[1]) * 111_320 * math.cos(math.radians(a[0]))
+              return math.hypot(dx, dy)
+
+
+          def points_along(way, every=40.0):
+              """The way's shape as points about `every` meters apart."""
+              nodes = [(n.location.lat, n.location.lon) for n in way.nodes if n.location.valid()]
+              if not nodes:
+                  return []
+              out = [nodes[0]]
+              last = nodes[0]
+              for a, b in zip(nodes, nodes[1:]):
+                  length = meters_between(a, b)
+                  if length > every * 2:
+                      steps = int(length // every)
+                      for i in range(1, steps):
+                          t = i / steps
+                          p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                          out.append(p)
+                          last = p
+                  if meters_between(last, b) >= every or b == nodes[-1]:
+                      out.append(b)
+                      last = b
+              return out
           KIND_KEYS = ["amenity", "shop", "tourism", "leisure", "office", "craft", "healthcare",
                        "historic", "aeroway", "railway", "public_transport", "man_made", "building", "landuse"]
 
@@ -2120,7 +2284,14 @@ jobs:
                                          PRIMARY KEY(street, number)) WITHOUT ROWID;
                   CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, address TEXT,
                                       city TEXT, lat INTEGER NOT NULL, lon INTEGER NOT NULL, rank INTEGER NOT NULL);
+                  CREATE TABLE street_points(street INTEGER NOT NULL, lat INTEGER NOT NULL, lon INTEGER NOT NULL,
+                                             class INTEGER NOT NULL);
               """)
+              point_rows = []
+
+              def flush_points():
+                  db.executemany("INSERT INTO street_points VALUES (?,?,?,?)", point_rows)
+                  point_rows.clear()
 
               # Streets: one row per street name and town; every piece of street
               # in a ~5 km grid, so an address finds its street nearby.
@@ -2160,12 +2331,18 @@ jobs:
 
                   highway = tags.get("highway")
                   name = tags.get("name") or ""
-                  if obj.is_way() and highway and name and highway not in SKIP_HIGHWAY_STREETS:
+                  road = name or (ref_name(tags["ref"]) if tags.get("ref") else "")
+                  if obj.is_way() and highway and road and highway not in SKIP_HIGHWAY_STREETS:
                       mid = middle(obj)
                       if mid:
                           city = town_near(*mid)
-                          sid = street_id(name, city, *mid)
-                          street_grid.add(mid[0], mid[1], (terms(name), sid))
+                          sid = street_id(road, city, *mid)
+                          street_grid.add(mid[0], mid[1], (terms(road), sid))
+                          cls = ROAD_CLASS.get(highway, 9)
+                          for lat, lon in points_along(obj):
+                              point_rows.append((sid, e6(lat), e6(lon), cls))
+                          if len(point_rows) >= 200_000:
+                              flush_points()
                       continue
 
                   number = tags.get("addr:housenumber")
@@ -2198,6 +2375,7 @@ jobs:
                   extra = " ".join(filter(None, [tags.get("brand"), tags.get("cuisine", "").replace(";", " "), words]))
                   places.append((shown, kind, address, city, point[0], point[1], 10, extra))
 
+              flush_points()
               print(f"read {count:,} objects in {time.time() - started:.0f} s", flush=True)
 
               # Addresses onto streets: the same street name within ~10 km, or a new
@@ -2237,13 +2415,15 @@ jobs:
               db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
                              ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
                               for pid, name, kind, address, city, _, _, _, extra in place_rows))
-              # Places in a box (the businesses at a spot).
+              # Places in a box (the businesses at a spot), streets near a spot.
               db.execute("CREATE INDEX places_lat ON places(lat)")
+              db.execute("CREATE INDEX street_points_lat ON street_points(lat)")
               db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
               db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
               db.executemany("INSERT INTO meta VALUES (?, ?)", [
                   ("version", VERSION), ("build", build),
                   ("streets", str(len(street_rows))), ("addresses", str(len(addresses))), ("places", str(len(place_rows))),
+                  ("street_points", str(db.execute("SELECT count(*) FROM street_points").fetchone()[0])),
               ])
               db.commit()
               db.execute("VACUUM")
@@ -2766,6 +2946,9 @@ jobs:
             addresses(street, number, lat, lon)                house numbers
             places(id, name, kind, address, city, lat, lon, rank)
             places_fts(terms)                                  docid = places.id
+            street_points(street, lat, lon, class)             points every ~40 m along
+                                                               each street (road names,
+                                                               nearest address)
             meta(key, value)
           lat/lon are degrees × 1,000,000. "terms" are the words to search,
           written the way search() in the app writes what's typed (terms() below
@@ -2780,7 +2963,7 @@ jobs:
 
           import osmium
 
-          VERSION = "1"
+          VERSION = "2"
 
           # Street words written short, both here and in the app, so "W Main St"
           # finds "West Main Street".
@@ -2831,6 +3014,47 @@ jobs:
               "hamlet": 5, "neighbourhood": 6, "locality": 7, "island": 6, "isolated_dwelling": 8,
           }
           CITY_KINDS = {"city", "town", "village"}
+          # Road class for the app (default speed limits): 1 freeway … 9 track.
+          ROAD_CLASS = {
+              "motorway": 1, "motorway_link": 1, "trunk": 2, "trunk_link": 2,
+              "primary": 3, "primary_link": 3, "secondary": 4, "secondary_link": 4,
+              "tertiary": 5, "tertiary_link": 5, "unclassified": 6,
+              "residential": 7, "living_street": 7, "service": 8, "track": 9,
+          }
+
+
+          def ref_name(ref):
+              """"I 10;US 60" → "I-10" (OpenStreetMap writes route numbers with a space)."""
+              first = ref.split(";")[0].strip()
+              return re.sub(r"^([A-Za-z]{1,3}) (\d+[A-Za-z]?)$", r"\1-\2", first)
+
+
+          def meters_between(a, b):
+              dy = (b[0] - a[0]) * 111_320
+              dx = (b[1] - a[1]) * 111_320 * math.cos(math.radians(a[0]))
+              return math.hypot(dx, dy)
+
+
+          def points_along(way, every=40.0):
+              """The way's shape as points about `every` meters apart."""
+              nodes = [(n.location.lat, n.location.lon) for n in way.nodes if n.location.valid()]
+              if not nodes:
+                  return []
+              out = [nodes[0]]
+              last = nodes[0]
+              for a, b in zip(nodes, nodes[1:]):
+                  length = meters_between(a, b)
+                  if length > every * 2:
+                      steps = int(length // every)
+                      for i in range(1, steps):
+                          t = i / steps
+                          p = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+                          out.append(p)
+                          last = p
+                  if meters_between(last, b) >= every or b == nodes[-1]:
+                      out.append(b)
+                      last = b
+              return out
           KIND_KEYS = ["amenity", "shop", "tourism", "leisure", "office", "craft", "healthcare",
                        "historic", "aeroway", "railway", "public_transport", "man_made", "building", "landuse"]
 
@@ -2970,7 +3194,14 @@ jobs:
                                          PRIMARY KEY(street, number)) WITHOUT ROWID;
                   CREATE TABLE places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT, address TEXT,
                                       city TEXT, lat INTEGER NOT NULL, lon INTEGER NOT NULL, rank INTEGER NOT NULL);
+                  CREATE TABLE street_points(street INTEGER NOT NULL, lat INTEGER NOT NULL, lon INTEGER NOT NULL,
+                                             class INTEGER NOT NULL);
               """)
+              point_rows = []
+
+              def flush_points():
+                  db.executemany("INSERT INTO street_points VALUES (?,?,?,?)", point_rows)
+                  point_rows.clear()
 
               # Streets: one row per street name and town; every piece of street
               # in a ~5 km grid, so an address finds its street nearby.
@@ -3010,12 +3241,18 @@ jobs:
 
                   highway = tags.get("highway")
                   name = tags.get("name") or ""
-                  if obj.is_way() and highway and name and highway not in SKIP_HIGHWAY_STREETS:
+                  road = name or (ref_name(tags["ref"]) if tags.get("ref") else "")
+                  if obj.is_way() and highway and road and highway not in SKIP_HIGHWAY_STREETS:
                       mid = middle(obj)
                       if mid:
                           city = town_near(*mid)
-                          sid = street_id(name, city, *mid)
-                          street_grid.add(mid[0], mid[1], (terms(name), sid))
+                          sid = street_id(road, city, *mid)
+                          street_grid.add(mid[0], mid[1], (terms(road), sid))
+                          cls = ROAD_CLASS.get(highway, 9)
+                          for lat, lon in points_along(obj):
+                              point_rows.append((sid, e6(lat), e6(lon), cls))
+                          if len(point_rows) >= 200_000:
+                              flush_points()
                       continue
 
                   number = tags.get("addr:housenumber")
@@ -3048,6 +3285,7 @@ jobs:
                   extra = " ".join(filter(None, [tags.get("brand"), tags.get("cuisine", "").replace(";", " "), words]))
                   places.append((shown, kind, address, city, point[0], point[1], 10, extra))
 
+              flush_points()
               print(f"read {count:,} objects in {time.time() - started:.0f} s", flush=True)
 
               # Addresses onto streets: the same street name within ~10 km, or a new
@@ -3087,13 +3325,15 @@ jobs:
               db.executemany("INSERT INTO places_fts(docid, terms) VALUES (?, ?)",
                              ((pid, " ".join(filter(None, [terms(name), terms(kind), terms(extra), terms(city)])))
                               for pid, name, kind, address, city, _, _, _, extra in place_rows))
-              # Places in a box (the businesses at a spot).
+              # Places in a box (the businesses at a spot), streets near a spot.
               db.execute("CREATE INDEX places_lat ON places(lat)")
+              db.execute("CREATE INDEX street_points_lat ON street_points(lat)")
               db.execute("INSERT INTO streets_fts(streets_fts) VALUES ('optimize')")
               db.execute("INSERT INTO places_fts(places_fts) VALUES ('optimize')")
               db.executemany("INSERT INTO meta VALUES (?, ?)", [
                   ("version", VERSION), ("build", build),
                   ("streets", str(len(street_rows))), ("addresses", str(len(addresses))), ("places", str(len(place_rows))),
+                  ("street_points", str(db.execute("SELECT count(*) FROM street_points").fetchone()[0])),
               ])
               db.commit()
               db.execute("VACUUM")
