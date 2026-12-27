@@ -1,0 +1,130 @@
+# Backup copies of the Swift packages FindMap is built with, in case one
+# ever disappears from GitHub. Forks (on nyck1111) keep the code; this job
+# keeps what forks don't: the prebuilt frameworks the packages download
+# from their release pages (MapLibre's map engine, Valhalla's routing
+# library), with their checksums and licenses, on the release
+# "package-backups" here.
+#
+# If a package is ever gone: see PACKAGES.md on that release.
+name: Package backups
+
+on:
+  schedule:
+    # Monthly, the 3rd.
+    - cron: "41 7 3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-backups
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+  # "url version" per line: the versions FindMap pins (update when the app does).
+  PACKAGES: |
+    https://github.com/maplibre/maplibre-gl-native-distribution 7.1.0
+    https://github.com/Rallista/valhalla-mobile 0.6.6
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Make sure the release exists
+        run: |
+          gh release view package-backups -R "$REPO" >/dev/null 2>&1 || \
+            gh release create package-backups -R "$REPO" --title "Package backups" \
+              --notes "Backup copies of the Swift packages FindMap is built with. See PACKAGES.md."
+
+      - name: Back up each package
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          echo "# FindMap package backups" > out/PACKAGES.md
+          echo "" >> out/PACKAGES.md
+          echo "Made $(date -u +%Y-%m-%d). If a package is gone from GitHub: point Xcode at the fork on github.com/nyck1111, and if its prebuilt framework is gone too, use the zip below (same checksum)." >> out/PACKAGES.md
+
+          backup() {
+            url="$1"; version="$2"; depth="$3"
+            name=$(basename "$url" .git)
+            dir="src-$name"
+            [ -d "$dir" ] && return 0
+            # Tags are "1.2.3" or "v1.2.3"; no version: the main branch.
+            if [ -n "$version" ] && git clone -q --depth 1 --branch "$version" "$url" "$dir" 2>/dev/null; then :
+            elif [ -n "$version" ] && git clone -q --depth 1 --branch "v$version" "$url" "$dir" 2>/dev/null; then version="v$version"
+            else git clone -q --depth 1 "$url" "$dir"; version="${version:-main}"
+            fi
+            label="${name}-${version}"
+            echo "== $label"
+            tar -czf "out/$label-source.tar.gz" --exclude=.git -C "$dir" .
+            {
+              echo ""
+              echo "## $name $version"
+              echo ""
+              echo "- From: $url"
+              echo "- Source: \`$label-source.tar.gz\`"
+            } >> out/PACKAGES.md
+
+            # Prebuilt frameworks: .binaryTarget(name: "...", url: "...", checksum: "...")
+            if [ -f "$dir/Package.swift" ]; then
+              python3 -I - "$dir/Package.swift" > binaries.txt <<'PY'
+          import re, sys
+          text = open(sys.argv[1]).read()
+          for m in re.finditer(r'\.binaryTarget\s*\((.*?)\)', text, re.S):
+              body = m.group(1)
+              name = re.search(r'name\s*:\s*"([^"]+)"', body)
+              url = re.search(r'url\s*:\s*"([^"]+)"', body)
+              checksum = re.search(r'checksum\s*:\s*"([^"]+)"', body)
+              if url:
+                  print(name.group(1) if name else "binary", url.group(1), checksum.group(1) if checksum else "")
+          PY
+              while read -r target binary_url checksum; do
+                file="$label-$target.zip"
+                echo "   $target: $binary_url"
+                curl -fsSL --retry 3 -o "out/$file" "$binary_url"
+                got=$(sha256sum "out/$file" | cut -d' ' -f1)
+                if [ -n "$checksum" ] && [ "$got" != "$checksum" ]; then
+                  echo "::error::$file checksum doesn't match Package.swift ($got vs $checksum)"
+                  exit 1
+                fi
+                {
+                  echo "- Framework \`$target\`: \`$file\`"
+                  echo "  - Original: $binary_url"
+                  echo "  - Checksum: \`$got\`"
+                } >> out/PACKAGES.md
+              done < binaries.txt
+
+              # The packages it needs, one level down (their main branch
+              # unless it names a version).
+              if [ "$depth" -lt 2 ]; then
+                { grep -oE '\.package\([^)]*url:[[:space:]]*"[^"]+"[^)]*\)' "$dir/Package.swift" || true; } | while read -r line; do
+                  dep_url=$(echo "$line" | sed -E 's/.*url:[[:space:]]*"([^"]+)".*/\1/')
+                  dep_version=$(echo "$line" | sed -nE 's/.*(exact|from):[[:space:]]*"([^"]+)".*/\2/p')
+                  backup "$dep_url" "$dep_version" $((depth + 1))
+                done
+              fi
+            fi
+            for license in LICENSE LICENSE.md LICENSE.txt; do
+              if [ -f "$dir/$license" ]; then
+                cp "$dir/$license" "out/$label-$license"
+                echo "- License: \`$label-$license\`" >> out/PACKAGES.md
+              fi
+            done
+          }
+
+          while read -r url version; do
+            [ -z "$url" ] && continue
+            backup "$url" "$version" 0
+          done <<< "$PACKAGES"
+
+          ls -la out
+          cat out/PACKAGES.md
+
+      - name: Upload
+        run: |
+          gh release upload package-backups out/* -R "$REPO" --clobber
+          echo "Uploaded $(ls out | wc -l) files"
