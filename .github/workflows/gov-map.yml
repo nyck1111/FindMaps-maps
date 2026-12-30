@@ -530,7 +530,11 @@ jobs:
           Deletes the output when nothing was downloaded: the map is still made,
           without house numbers.
 
-          usage: fetch_nad.py STATE out.geojson [minutes] [west,south,east,north]
+          With "streets" as a 5th argument (FindMap's search files), each point
+          also gets its street name ({"n": "1234", "s": "Main St"}) and only
+          points with one are kept.
+
+          usage: fetch_nad.py STATE out.geojson [minutes] [west,south,east,north] [streets]
           """
           import json
           import os
@@ -578,7 +582,16 @@ jobs:
               raise RuntimeError(f"the address service didn't answer ({last})")
 
 
-          def main(state, out, minutes="80", box=""):
+          def street_fields(fields):
+              """The NAD fields that make up the street name, in order: the full name
+              when there is one, else its parts (pre-direction, name, type…)."""
+              if "stnam_full" in fields:
+                  return [fields["stnam_full"]]
+              parts = ["st_premod", "st_predir", "st_pretyp", "st_presep", "st_name", "st_postyp", "st_posdir", "st_posmod"]
+              return [fields[p] for p in parts if p in fields]
+
+
+          def main(state, out, minutes="80", box="", streets=""):
               deadline = time.time() + float(minutes) * 60
               written = 0
               try:
@@ -600,6 +613,10 @@ jobs:
               if not number:
                   print("::warning::The address service has no house-number field; house numbers skipped", flush=True)
                   return finish(out, 0)
+              street = street_fields(fields) if streets == "streets" else []
+              if streets == "streets" and not street:
+                  print("::warning::The address service has no street-name fields; house numbers skipped", flush=True)
+                  return finish(out, 0)
 
               # Squares to fetch, west to east, south to north.
               todo = []
@@ -619,7 +636,7 @@ jobs:
                   while todo and time.time() < deadline:
                       sq = todo.pop()
                       try:
-                          rows = fetch_square(sq, number, oid, page, deadline)
+                          rows = fetch_square(sq, number, oid, page, deadline, street)
                       except Refused as ex:
                           refused += 1
                           if refused >= 40 and written == 0:
@@ -636,10 +653,11 @@ jobs:
                       except RuntimeError as ex:
                           print(f"::warning::Stopped early ({ex}); the map gets the house numbers downloaded so far", flush=True)
                           break
-                      for x, y, num in rows:
+                      for x, y, num, name in rows:
+                          props = {"n": num, "s": name} if street else {"n": num}
                           f.write(("" if first else ",\n") + json.dumps(
                               {"type": "Feature", "geometry": {"type": "Point", "coordinates": [x, y]},
-                               "properties": {"n": num}}, separators=(",", ":")))
+                               "properties": props}, separators=(",", ":")))
                           first = False
                           written += 1
                       seen_squares += 1
@@ -653,15 +671,16 @@ jobs:
               return finish(out, written)
 
 
-          def fetch_square(sq, number, oid, page, deadline):
-              """All house numbers in one square, paged by object id."""
+          def fetch_square(sq, number, oid, page, deadline, street=()):
+              """All house numbers in one square (with their street names when
+              asked), paged by object id."""
               x0, y0, x1, y1 = sq
               rows, last = [], -1
               while time.time() < deadline:
                   data = call({
                       "where": f"{oid} > {last}", "geometry": f"{x0},{y0},{x1},{y1}",
                       "geometryType": "esriGeometryEnvelope", "inSR": "4326",
-                      "spatialRel": "esriSpatialRelIntersects", "outFields": f"{number},{oid}",
+                      "spatialRel": "esriSpatialRelIntersects", "outFields": ",".join([number, oid, *street]),
                       "orderByFields": oid, "resultRecordCount": page, "returnGeometry": "true",
                       "outSR": "4326", "f": "json",
                   })
@@ -676,8 +695,12 @@ jobs:
                       if num is None or "x" not in g:
                           continue
                       num = str(num).strip()
+                      name = " ".join(str(a.get(p) or "").strip() for p in street).strip()
+                      name = " ".join(name.split())
+                      if street and not name:
+                          continue
                       if num and num != "0":
-                          rows.append((round(g["x"], 6), round(g["y"], 6), num))
+                          rows.append((round(g["x"], 6), round(g["y"], 6), num, name))
                   if len(feats) < page and not data.get("exceededTransferLimit"):
                       break
                   if not feats:
@@ -692,7 +715,7 @@ jobs:
 
 
           if __name__ == "__main__":
-              main(*sys.argv[1:5])
+              main(*sys.argv[1:6])
           PY
           mkdir -p fmtiles/com/findmap/tiles
           cat > fmtiles/com/findmap/tiles/GovMap.java <<'JAVA'
@@ -1517,7 +1540,11 @@ jobs:
           Deletes the output when nothing was downloaded: the map is still made,
           without house numbers.
 
-          usage: fetch_nad.py STATE out.geojson [minutes] [west,south,east,north]
+          With "streets" as a 5th argument (FindMap's search files), each point
+          also gets its street name ({"n": "1234", "s": "Main St"}) and only
+          points with one are kept.
+
+          usage: fetch_nad.py STATE out.geojson [minutes] [west,south,east,north] [streets]
           """
           import json
           import os
@@ -1565,7 +1592,16 @@ jobs:
               raise RuntimeError(f"the address service didn't answer ({last})")
 
 
-          def main(state, out, minutes="80", box=""):
+          def street_fields(fields):
+              """The NAD fields that make up the street name, in order: the full name
+              when there is one, else its parts (pre-direction, name, type…)."""
+              if "stnam_full" in fields:
+                  return [fields["stnam_full"]]
+              parts = ["st_premod", "st_predir", "st_pretyp", "st_presep", "st_name", "st_postyp", "st_posdir", "st_posmod"]
+              return [fields[p] for p in parts if p in fields]
+
+
+          def main(state, out, minutes="80", box="", streets=""):
               deadline = time.time() + float(minutes) * 60
               written = 0
               try:
@@ -1587,6 +1623,10 @@ jobs:
               if not number:
                   print("::warning::The address service has no house-number field; house numbers skipped", flush=True)
                   return finish(out, 0)
+              street = street_fields(fields) if streets == "streets" else []
+              if streets == "streets" and not street:
+                  print("::warning::The address service has no street-name fields; house numbers skipped", flush=True)
+                  return finish(out, 0)
 
               # Squares to fetch, west to east, south to north.
               todo = []
@@ -1606,7 +1646,7 @@ jobs:
                   while todo and time.time() < deadline:
                       sq = todo.pop()
                       try:
-                          rows = fetch_square(sq, number, oid, page, deadline)
+                          rows = fetch_square(sq, number, oid, page, deadline, street)
                       except Refused as ex:
                           refused += 1
                           if refused >= 40 and written == 0:
@@ -1623,10 +1663,11 @@ jobs:
                       except RuntimeError as ex:
                           print(f"::warning::Stopped early ({ex}); the map gets the house numbers downloaded so far", flush=True)
                           break
-                      for x, y, num in rows:
+                      for x, y, num, name in rows:
+                          props = {"n": num, "s": name} if street else {"n": num}
                           f.write(("" if first else ",\n") + json.dumps(
                               {"type": "Feature", "geometry": {"type": "Point", "coordinates": [x, y]},
-                               "properties": {"n": num}}, separators=(",", ":")))
+                               "properties": props}, separators=(",", ":")))
                           first = False
                           written += 1
                       seen_squares += 1
@@ -1640,15 +1681,16 @@ jobs:
               return finish(out, written)
 
 
-          def fetch_square(sq, number, oid, page, deadline):
-              """All house numbers in one square, paged by object id."""
+          def fetch_square(sq, number, oid, page, deadline, street=()):
+              """All house numbers in one square (with their street names when
+              asked), paged by object id."""
               x0, y0, x1, y1 = sq
               rows, last = [], -1
               while time.time() < deadline:
                   data = call({
                       "where": f"{oid} > {last}", "geometry": f"{x0},{y0},{x1},{y1}",
                       "geometryType": "esriGeometryEnvelope", "inSR": "4326",
-                      "spatialRel": "esriSpatialRelIntersects", "outFields": f"{number},{oid}",
+                      "spatialRel": "esriSpatialRelIntersects", "outFields": ",".join([number, oid, *street]),
                       "orderByFields": oid, "resultRecordCount": page, "returnGeometry": "true",
                       "outSR": "4326", "f": "json",
                   })
@@ -1663,8 +1705,12 @@ jobs:
                       if num is None or "x" not in g:
                           continue
                       num = str(num).strip()
+                      name = " ".join(str(a.get(p) or "").strip() for p in street).strip()
+                      name = " ".join(name.split())
+                      if street and not name:
+                          continue
                       if num and num != "0":
-                          rows.append((round(g["x"], 6), round(g["y"], 6), num))
+                          rows.append((round(g["x"], 6), round(g["y"], 6), num, name))
                   if len(feats) < page and not data.get("exceededTransferLimit"):
                       break
                   if not feats:
@@ -1679,7 +1725,7 @@ jobs:
 
 
           if __name__ == "__main__":
-              main(*sys.argv[1:5])
+              main(*sys.argv[1:6])
           PY
           mkdir -p fmtiles/com/findmap/tiles
           cat > fmtiles/com/findmap/tiles/GovMap.java <<'JAVA'
