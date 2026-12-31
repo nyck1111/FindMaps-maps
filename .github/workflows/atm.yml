@@ -1,0 +1,381 @@
+# Every ATM in a state (California to start), from OpenStreetMap, for
+# FindMap's map: the 🏧 on the map comes from this list. ATMs mapped on
+# their own, places that say they have one, and likely ones (banks, and
+# chains like 7-Eleven, Circle K, Chevron, Safeway, CVS). Goes on the
+# release "atms" as atms-CA.json (one file per state); the app downloads
+# it and checks for a new one every two weeks.
+name: ATM list
+
+on:
+  schedule:
+    # Twice a month, the 3rd and 17th.
+    - cron: "53 11 3,17 * *"
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "State codes, comma-separated (CA, NV, AZ…)"
+        type: string
+        default: "CA"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: atms
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Make sure the release exists
+        run: |
+          gh release view atms -R "$REPO" >/dev/null 2>&1 || \
+            gh release create atms -R "$REPO" --title "ATM list" \
+              --notes "Every ATM by state for FindMap's map, from OpenStreetMap (© OpenStreetMap contributors, ODbL)."
+
+      - name: Tools
+        run: |
+          # Its own Python (python3 -I skips packages pip puts in the
+          # user's folder).
+          python3 -m venv /tmp/osm || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv && python3 -m venv /tmp/osm
+          }
+          /tmp/osm/bin/pip install --quiet osmium
+          /tmp/osm/bin/python -I -c "import osmium" && echo "pyosmium ready"
+
+      - name: Write the builder
+        run: |
+          cat > build_atms.py <<'PY'
+          """Every ATM in a state, from OpenStreetMap, for FindMap's map.
+
+          usage: build_atms.py --slug CODE        (prints Geofabrik's name)
+                 build_atms.py CODE state.osm.pbf out.json
+
+          Three kinds, best first:
+            0  an ATM mapped on its own (amenity=atm): the machines outside banks,
+               the stand-alone ones in gas stations, stores and malls.
+            1  a place that says it has one (atm=yes): a bank, store or gas
+               station.
+            2  likely: a bank, or a chain store or gas station where ATMs are the
+               usual thing (7-Eleven, Circle K, Quik Stop, Chevron, Safeway, CVS…),
+               with nothing saying it doesn't (atm=no). Not confirmed.
+          An ATM inside a store gets the store's name as where it is. A place
+          already covered by a mapped ATM within 40 m isn't listed again.
+          Ones without an address get the closest address within 80 m; ones
+          without a town get the closest town.
+
+          Output: {"updated", "state", "source", "atms": [[lat, lon, name, operator,
+          inside, address, city, kind, network, fee, hours], ...]} north to south.
+          """
+          import datetime
+          import json
+          import math
+          import re
+          import sys
+
+          SLUGS = {
+              "AL": "alabama", "AK": "alaska", "AZ": "arizona", "AR": "arkansas", "CA": "california",
+              "CO": "colorado", "CT": "connecticut", "DE": "delaware", "DC": "district-of-columbia",
+              "FL": "florida", "GA": "georgia", "HI": "hawaii", "ID": "idaho", "IL": "illinois",
+              "IN": "indiana", "IA": "iowa", "KS": "kansas", "KY": "kentucky", "LA": "louisiana",
+              "ME": "maine", "MD": "maryland", "MA": "massachusetts", "MI": "michigan", "MN": "minnesota",
+              "MS": "mississippi", "MO": "missouri", "MT": "montana", "NE": "nebraska", "NV": "nevada",
+              "NH": "new-hampshire", "NJ": "new-jersey", "NM": "new-mexico", "NY": "new-york",
+              "NC": "north-carolina", "ND": "north-dakota", "OH": "ohio", "OK": "oklahoma", "OR": "oregon",
+              "PA": "pennsylvania", "RI": "rhode-island", "SC": "south-carolina", "SD": "south-dakota",
+              "TN": "tennessee", "TX": "texas", "UT": "utah", "VT": "vermont", "VA": "virginia",
+              "WA": "washington", "WV": "west-virginia", "WI": "wisconsin", "WY": "wyoming",
+              "PR": "puerto-rico",
+          }
+
+          # Chains where an ATM inside is the usual thing (names and brands, lower
+          # case, letters and digits only).
+          LIKELY_CHAINS = {
+              # Convenience stores and gas stations
+              "7eleven", "seveneleven", "circlek", "ampm", "arcoampm", "quikstop", "quickstop",
+              "chevron", "extramile", "speedway", "stopngo", "bpampm", "valero", "cornermart",
+              # Grocery
+              "safeway", "vons", "albertsons", "pavilions", "ralphs", "food4less", "foodsco",
+              "luckysupermarkets", "luckycalifornia", "savemart", "savemartsupermarkets", "foodmaxx",
+              "staterbros", "staterbrosmarkets", "raleys", "belair", "nobhillfoods", "smartfinal",
+              "winco", "wincofoods", "cardenas", "cardenasmarkets", "vallarta", "vallartasupermarkets",
+              "northgatemarket", "northgategonzalezmarket", "elsuper", "superiorgrocers",
+              "groceryoutlet", "99ranchmarket",
+              # Big stores and pharmacies
+              "walmart", "walmartsupercenter", "walmartneighborhoodmarket", "cvs", "cvspharmacy",
+              "walgreens", "kmart",
+          }
+          LIKELY_KINDS = {"convenience", "supermarket", "department_store", "chemist", "pharmacy", "general"}
+
+          ADDRESS_METERS = 80
+          TOWN_METERS = 20_000
+          SAME_ATM_METERS = 15
+          COVERED_METERS = 40
+          TOWN_KINDS = {"city": 0, "town": 1, "village": 2, "suburb": 3, "hamlet": 4}
+
+
+          def squeeze(text):
+              return re.sub(r"[^a-z0-9]", "", text.lower().replace("&", ""))
+
+
+          def meters(lat1, lon1, lat2, lon2):
+              dy = (lat2 - lat1) * 111_320
+              dx = (lon2 - lon1) * 111_320 * math.cos(math.radians((lat1 + lat2) / 2))
+              return math.hypot(dx, dy)
+
+
+          def spot(obj, osmium):
+              if isinstance(obj, osmium.osm.Node):
+                  return (obj.location.lat, obj.location.lon) if obj.location.valid() else None
+              lats, lons = [], []
+              for node in obj.nodes:
+                  if node.location.valid():
+                      lats.append(node.location.lat)
+                      lons.append(node.location.lon)
+              if not lats:
+                  return None
+              return sum(lats) / len(lats), sum(lons) / len(lons)
+
+
+          def closed(tags):
+              return any(key in tags for key in ("disused:amenity", "abandoned:amenity", "disused:shop",
+                                                 "abandoned:shop", "demolished", "was:amenity", "was:shop"))
+
+
+          def street_address(tags):
+              number, street = tags.get("addr:housenumber", ""), tags.get("addr:street", "")
+              return f"{number} {street}".strip() if number and street else ""
+
+
+          class Grid:
+              def __init__(self, size):
+                  self.size = size
+                  self.cells = {}
+
+              def key(self, lat, lon):
+                  return int(math.floor(lat / self.size)), int(math.floor(lon / self.size))
+
+              def add(self, lat, lon, item):
+                  self.cells.setdefault(self.key(lat, lon), []).append(item)
+
+              def near(self, lat, lon, reach=1):
+                  y, x = self.key(lat, lon)
+                  for dy in range(-reach, reach + 1):
+                      for dx in range(-reach, reach + 1):
+                          yield from self.cells.get((y + dy, x + dx), ())
+
+
+          def place_name(tags):
+              return tags.get("name") or tags.get("brand") or tags.get("operator") or ""
+
+
+          def is_likely_chain(tags):
+              if tags.get("amenity") == "fuel" or tags.get("shop") in LIKELY_KINDS:
+                  for value in (tags.get("brand", ""), tags.get("name", ""), tags.get("operator", "")):
+                      if value and squeeze(value) in LIKELY_CHAINS:
+                          return True
+              return False
+
+
+          def main(code, pbf, out):
+              import osmium
+
+              atms = []        # kind 0
+              places = []      # kind 1 or 2, and every possible "inside" store
+              hosts = Grid(0.001)
+
+              def add_place(tags, where):
+                  name = place_name(tags)
+                  if not name:
+                      return
+                  if tags.get("atm") == "no":
+                      kind = None
+                  elif tags.get("atm") in ("yes", "indoor", "outdoor"):
+                      kind = 1
+                  elif is_likely_chain(tags) or tags.get("amenity") == "bank":
+                      # (Most banks have an ATM; one with no ATM says atm=no.)
+                      kind = 2
+                  else:
+                      kind = None
+                  place = {
+                      "lat": where[0], "lon": where[1], "name": name, "kind": kind,
+                      "operator": tags.get("operator", "") or tags.get("brand", ""),
+                      "address": street_address(tags), "city": tags.get("addr:city", ""),
+                      "hours": tags.get("opening_hours", ""),
+                  }
+                  hosts.add(where[0], where[1], place)
+                  if kind is not None:
+                      places.append(place)
+
+              # Pass 1: ATMs, banks and gas stations.
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY) \
+                      .with_locations().with_filter(osmium.filter.TagFilter(
+                          ("amenity", "atm"), ("amenity", "bank"), ("amenity", "fuel"))):
+                  tags = {tag.k: tag.v for tag in obj.tags}
+                  if closed(tags) or tags.get("access") in ("private", "no"):
+                      continue
+                  where = spot(obj, osmium)
+                  if where is None:
+                      continue
+                  if tags.get("amenity") == "atm":
+                      atms.append({
+                          "lat": where[0], "lon": where[1],
+                          "name": tags.get("name") or tags.get("brand") or tags.get("operator") or "ATM",
+                          "operator": tags.get("operator", "") or tags.get("brand", ""),
+                          "inside": "", "address": street_address(tags), "city": tags.get("addr:city", ""),
+                          "kind": 0, "network": tags.get("network", ""),
+                          "fee": tags.get("fee", ""), "hours": tags.get("opening_hours", ""),
+                      })
+                  else:
+                      add_place(tags, where)
+              print(f"{code}: {len(atms)} ATMs mapped on their own")
+
+              # Pass 2: stores (ones with an ATM, chains, and every store an ATM
+              # could be inside).
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY) \
+                      .with_locations().with_filter(osmium.filter.KeyFilter("shop")):
+                  tags = {tag.k: tag.v for tag in obj.tags}
+                  if closed(tags) or tags.get("amenity") in ("atm", "bank", "fuel"):
+                      continue
+                  where = spot(obj, osmium)
+                  if where is not None:
+                      add_place(tags, where)
+              print(f"{code}: {sum(1 for p in places if p['kind'] == 1)} places say they have an ATM, "
+                    f"{sum(1 for p in places if p['kind'] == 2)} likely (chains)")
+
+              # The same ATM mapped twice: keep one.
+              kept, grid = [], Grid(0.001)
+              atms.sort(key=lambda a: -(bool(a["address"]) + bool(a["operator"]) + bool(a["network"])))
+              for atm in atms:
+                  if not any(meters(atm["lat"], atm["lon"], o["lat"], o["lon"]) <= SAME_ATM_METERS
+                             for o in grid.near(atm["lat"], atm["lon"])):
+                      kept.append(atm)
+                      grid.add(atm["lat"], atm["lon"], atm)
+
+              # Where a mapped ATM is: inside the closest store, bank or gas station
+              # within 40 m (its name, and its address and hours when the ATM has
+              # none).
+              for atm in kept:
+                  best, best_meters = None, COVERED_METERS
+                  for place in hosts.near(atm["lat"], atm["lon"]):
+                      distance = meters(atm["lat"], atm["lon"], place["lat"], place["lon"])
+                      if distance < best_meters:
+                          best, best_meters = place, distance
+                  if best:
+                      if squeeze(best["name"]) != squeeze(atm["name"]):
+                          atm["inside"] = best["name"]
+                      atm["address"] = atm["address"] or best["address"]
+                      atm["city"] = atm["city"] or best["city"]
+                      atm["hours"] = atm["hours"] or best["hours"]
+
+              # Places with an ATM (said or likely), unless a mapped one is there or
+              # another place already listed (a Chevron and its store): said first.
+              places.sort(key=lambda p: p["kind"])
+              for place in places:
+                  if any(meters(place["lat"], place["lon"], a["lat"], a["lon"]) <= COVERED_METERS
+                         for a in grid.near(place["lat"], place["lon"])):
+                      continue
+                  kept.append({
+                      "lat": place["lat"], "lon": place["lon"], "name": "ATM", "operator": "",
+                      "inside": place["name"], "address": place["address"], "city": place["city"],
+                      "kind": place["kind"], "network": "", "fee": "", "hours": place["hours"],
+                  })
+                  grid.add(place["lat"], place["lon"], kept[-1])
+
+              # Closest address and town.
+              no_address, no_town = Grid(0.001), Grid(0.1)
+              for atm in kept:
+                  if not atm["address"]:
+                      no_address.add(atm["lat"], atm["lon"], atm)
+                      atm["_address_meters"] = ADDRESS_METERS
+                  if not atm["city"]:
+                      no_town.add(atm["lat"], atm["lon"], atm)
+                      atm["_town_score"] = float("inf")
+              if no_address.cells or no_town.cells:
+                  for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY) \
+                          .with_locations().with_filter(osmium.filter.KeyFilter("addr:housenumber", "place")):
+                      tags = {tag.k: tag.v for tag in obj.tags}
+                      place = tags.get("place")
+                      address = street_address(tags)
+                      if not address and not (place in TOWN_KINDS and tags.get("name")):
+                          continue
+                      where = spot(obj, osmium)
+                      if where is None:
+                          continue
+                      lat, lon = where
+                      if address:
+                          for atm in no_address.near(lat, lon):
+                              distance = meters(lat, lon, atm["lat"], atm["lon"])
+                              if distance < atm["_address_meters"]:
+                                  atm["_address_meters"] = distance
+                                  atm["address"] = address
+                                  if tags.get("addr:city"):
+                                      atm["_address_city"] = tags["addr:city"]
+                      if place in TOWN_KINDS and tags.get("name") and isinstance(obj, osmium.osm.Node):
+                          weight = 1 + 0.25 * TOWN_KINDS[place]
+                          for atm in no_town.near(lat, lon, reach=2):
+                              distance = meters(lat, lon, atm["lat"], atm["lon"])
+                              if distance <= TOWN_METERS and distance * weight < atm["_town_score"]:
+                                  atm["_town_score"] = distance * weight
+                                  atm["_town_name"] = tags["name"]
+
+              rows = []
+              for atm in kept:
+                  city = atm["city"] or atm.get("_address_city") or atm.get("_town_name", "")
+                  rows.append([round(atm["lat"], 6), round(atm["lon"], 6), atm["name"], atm["operator"],
+                               atm["inside"], atm["address"], city, atm["kind"], atm["network"],
+                               atm["fee"], atm["hours"]])
+              rows.sort(key=lambda row: (-row[0], row[1]))
+              counts = [sum(1 for r in rows if r[7] == k) for k in (0, 1, 2)]
+              print(f"{code}: {len(rows)} ATMs: {counts[0]} mapped, {counts[1]} said by the place, {counts[2]} likely; "
+                    f"{sum(1 for r in rows if r[5])} with an address")
+
+              with open(out, "w") as f:
+                  json.dump({
+                      "updated": datetime.date.today().isoformat(),
+                      "state": code,
+                      "source": "© OpenStreetMap contributors (ODbL)",
+                      "counts": {"mapped": counts[0], "said": counts[1], "likely": counts[2]},
+                      "atms": rows,
+                  }, f, separators=(",", ":"), ensure_ascii=False)
+
+
+          if __name__ == "__main__":
+              if len(sys.argv) == 3 and sys.argv[1] == "--slug":
+                  slug = SLUGS.get(sys.argv[2].upper())
+                  if not slug:
+                      sys.exit(f"Unknown state code {sys.argv[2]}")
+                  print(slug)
+              elif len(sys.argv) == 4:
+                  main(sys.argv[1].upper(), sys.argv[2], sys.argv[3])
+              else:
+                  sys.exit(__doc__)
+          PY
+
+      - name: Build and upload each state
+        env:
+          STATES: ${{ inputs.states || 'CA' }}
+        run: |
+          set -euo pipefail
+          retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "Retrying ($i)…"; sleep 20; done; return 1; }
+          for code in $(echo "$STATES" | tr ',' ' '); do
+            code=$(echo "$code" | tr '[:lower:]' '[:upper:]')
+            slug=$(/tmp/osm/bin/python -I build_atms.py --slug "$code")
+            echo "::group::$code ($slug)"
+            retry curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o state.osm.pbf \
+              "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf"
+            ls -la state.osm.pbf
+            /tmp/osm/bin/python -I build_atms.py "$code" state.osm.pbf "atms-$code.json"
+            ls -la "atms-$code.json"
+            retry gh release upload atms "atms-$code.json" -R "$REPO" --clobber
+            counts=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); c=d['counts']; print(f\"{len(d['atms'])} ATMs ({c['mapped']} mapped, {c['said']} said by the place, {c['likely']} likely)\")" "atms-$code.json")
+            echo "**$code:** $counts" >> "$GITHUB_STEP_SUMMARY"
+            rm -f state.osm.pbf
+            echo "::endgroup::"
+          done
