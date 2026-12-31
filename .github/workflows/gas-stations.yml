@@ -1,17 +1,19 @@
-# Every gas station in a state (California to start), from OpenStreetMap,
-# for FindMap's map: the ⛽ on the map comes from this list. Goes on the
-# release "gas-stations" as gas-stations-CA.json (one file per state);
-# the app downloads it and checks for a new one every two weeks.
+# Every gas station by state, from OpenStreetMap, for FindMap's map: the
+# ⛽ on the map comes from these lists. One file per state on the release
+# "gas-stations" (gas-stations-CA.json…), plus gas-stations-index.json
+# (each state's count and area), which the app uses to download the
+# states around you. Run with "ALL" for the whole United States (each
+# state is its own job, a few at a time).
 name: Gas station list
 
 on:
   schedule:
-    # Twice a month, the 2nd and 16th (stations open and close).
+    # Twice a month, the 2nd and 16th: every state already on the release.
     - cron: "37 11 2,16 * *"
   workflow_dispatch:
     inputs:
       states:
-        description: "State codes, comma-separated (CA, NV, AZ…)"
+        description: "State codes, comma-separated (CA, NV, AZ…), or ALL for the whole U.S."
         type: string
         default: "CA"
 
@@ -27,9 +29,11 @@ env:
   REPO: ${{ github.repository }}
 
 jobs:
-  build:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 10
+    outputs:
+      states: ${{ steps.pick.outputs.states }}
     steps:
       - name: Make sure the release exists
         run: |
@@ -37,6 +41,40 @@ jobs:
             gh release create gas-stations -R "$REPO" --title "Gas station list" \
               --notes "Every gas station by state for FindMap's map, from OpenStreetMap (© OpenStreetMap contributors, ODbL)."
 
+      - name: Which states
+        id: pick
+        env:
+          INPUT_STATES: ${{ inputs.states }}
+        run: |
+          set -euo pipefail
+          all="AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR"
+          wanted="$INPUT_STATES"
+          if [ -z "$wanted" ]; then
+            # The twice-a-month run: every state already on the release.
+            wanted=$(gh release view gas-stations -R "$REPO" --json assets -q '.assets[].name' \
+              | sed -n 's/^gas-stations-\([A-Z][A-Z]\)\.json$/\1/p' | tr '\n' ' ')
+            [ -n "$wanted" ] || wanted="CA"
+          fi
+          wanted=$(echo "$wanted" | tr '[:lower:]' '[:upper:]' | tr ',' ' ')
+          if [ "$(echo "$wanted" | xargs)" = "ALL" ]; then wanted="$all"; fi
+          for code in $wanted; do
+            case " $all " in *" $code "*) ;; *) echo "::error::Unknown state code $code"; exit 1 ;; esac
+          done
+          states=$(python3 -c "import json,sys; print(json.dumps(sorted(set(sys.argv[1].split()))))" "$wanted")
+          echo "states=$states" >> "$GITHUB_OUTPUT"
+          echo "States: $states" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # A few at a time, to go easy on Geofabrik's downloads.
+      max-parallel: 6
+      matrix:
+        code: ${{ fromJSON(needs.plan.outputs.states) }}
+    steps:
       - name: Tools
         run: |
           # Its own Python (python3 -I skips packages pip puts in the
@@ -254,24 +292,55 @@ jobs:
                   sys.exit(__doc__)
           PY
 
-      - name: Build and upload each state
+      - name: Build and upload ${{ matrix.code }}
         env:
-          STATES: ${{ inputs.states || 'CA' }}
+          CODE: ${{ matrix.code }}
         run: |
           set -euo pipefail
           retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "Retrying ($i)…"; sleep 20; done; return 1; }
-          for code in $(echo "$STATES" | tr ',' ' '); do
-            code=$(echo "$code" | tr '[:lower:]' '[:upper:]')
-            slug=$(/tmp/osm/bin/python -I build_gas_stations.py --slug "$code")
-            echo "::group::$code ($slug)"
-            retry curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o state.osm.pbf \
-              "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf"
-            ls -la state.osm.pbf
-            /tmp/osm/bin/python -I build_gas_stations.py "$code" state.osm.pbf "gas-stations-$code.json"
-            ls -la "gas-stations-$code.json"
-            retry gh release upload gas-stations "gas-stations-$code.json" -R "$REPO" --clobber
-            count=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['stations']))" "gas-stations-$code.json")
-            echo "**$code:** $count gas stations" >> "$GITHUB_STEP_SUMMARY"
-            rm -f state.osm.pbf
-            echo "::endgroup::"
-          done
+          slug=$(/tmp/osm/bin/python -I build_gas_stations.py --slug "$CODE")
+          retry curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o state.osm.pbf \
+            "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf"
+          ls -la state.osm.pbf
+          /tmp/osm/bin/python -I build_gas_stations.py "$CODE" state.osm.pbf "gas-stations-$CODE.json"
+          ls -la "gas-stations-$CODE.json"
+          retry gh release upload gas-stations "gas-stations-$CODE.json" -R "$REPO" --clobber
+          count=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['stations']))" "gas-stations-$CODE.json")
+          echo "**$CODE:** $count gas stations" >> "$GITHUB_STEP_SUMMARY"
+
+  index:
+    # After the states (even if one failed): the list of states, their
+    # counts and areas, from every state file on the release.
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Make the index
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh release download gas-stations -R "$REPO" -p 'gas-stations-??.json' -D assets --clobber
+          python3 - <<'PY'
+          import datetime, glob, json
+          states = {}
+          for path in sorted(glob.glob("assets/gas-stations-??.json")):
+              data = json.load(open(path))
+              rows = data.get("stations") or []
+              if not rows:
+                  continue
+              lats = [row[0] for row in rows]
+              lons = [row[1] for row in rows]
+              states[data["state"]] = {
+                  "count": len(rows),
+                  "updated": data.get("updated", ""),
+                  "bbox": [round(min(lats), 3), round(min(lons), 3), round(max(lats), 3), round(max(lons), 3)],
+              }
+          json.dump({"updated": datetime.date.today().isoformat(), "states": states},
+                    open("gas-stations-index.json", "w"), separators=(",", ":"))
+          total = sum(state["count"] for state in states.values())
+          print(f"{len(states)} states, {total} gas stations")
+          with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"**Index:** {len(states)} states, {total} gas stations\n")
+          PY
+          gh release upload gas-stations gas-stations-index.json -R "$REPO" --clobber
