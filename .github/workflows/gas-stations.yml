@@ -1,0 +1,277 @@
+# Every gas station in a state (California to start), from OpenStreetMap,
+# for FindMap's map: the ⛽ on the map comes from this list. Goes on the
+# release "gas-stations" as gas-stations-CA.json (one file per state);
+# the app downloads it and checks for a new one every two weeks.
+name: Gas station list
+
+on:
+  schedule:
+    # Twice a month, the 2nd and 16th (stations open and close).
+    - cron: "37 11 2,16 * *"
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "State codes, comma-separated (CA, NV, AZ…)"
+        type: string
+        default: "CA"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gas-stations
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Make sure the release exists
+        run: |
+          gh release view gas-stations -R "$REPO" >/dev/null 2>&1 || \
+            gh release create gas-stations -R "$REPO" --title "Gas station list" \
+              --notes "Every gas station by state for FindMap's map, from OpenStreetMap (© OpenStreetMap contributors, ODbL)."
+
+      - name: Tools
+        run: |
+          # Its own Python (python3 -I skips packages pip puts in the
+          # user's folder).
+          python3 -m venv /tmp/osm || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv && python3 -m venv /tmp/osm
+          }
+          /tmp/osm/bin/pip install --quiet osmium
+          /tmp/osm/bin/python -I -c "import osmium" && echo "pyosmium ready"
+
+      - name: Write the builder
+        run: |
+          cat > build_gas_stations.py <<'PY'
+          """Every gas station in a state, from OpenStreetMap, for FindMap's map.
+
+          usage: build_gas_stations.py --slug CODE        (prints Geofabrik's name)
+                 build_gas_stations.py CODE state.osm.pbf out.json
+
+          Gas stations are amenity=fuel (points and building outlines). Ones
+          without an address get the closest address within 80 m; ones without a
+          town get the closest town. Private and closed ones are left out, and a
+          station drawn twice (a point and an outline) is kept once.
+
+          Output: {"updated", "state", "source", "stations": [[lat, lon, name,
+          brand, address, city], ...]} sorted north to south.
+          """
+          import datetime
+          import json
+          import math
+          import sys
+
+          import osmium
+
+          SLUGS = {
+              "AL": "alabama", "AK": "alaska", "AZ": "arizona", "AR": "arkansas", "CA": "california",
+              "CO": "colorado", "CT": "connecticut", "DE": "delaware", "DC": "district-of-columbia",
+              "FL": "florida", "GA": "georgia", "HI": "hawaii", "ID": "idaho", "IL": "illinois",
+              "IN": "indiana", "IA": "iowa", "KS": "kansas", "KY": "kentucky", "LA": "louisiana",
+              "ME": "maine", "MD": "maryland", "MA": "massachusetts", "MI": "michigan", "MN": "minnesota",
+              "MS": "mississippi", "MO": "missouri", "MT": "montana", "NE": "nebraska", "NV": "nevada",
+              "NH": "new-hampshire", "NJ": "new-jersey", "NM": "new-mexico", "NY": "new-york",
+              "NC": "north-carolina", "ND": "north-dakota", "OH": "ohio", "OK": "oklahoma", "OR": "oregon",
+              "PA": "pennsylvania", "RI": "rhode-island", "SC": "south-carolina", "SD": "south-dakota",
+              "TN": "tennessee", "TX": "texas", "UT": "utah", "VT": "vermont", "VA": "virginia",
+              "WA": "washington", "WV": "west-virginia", "WI": "wisconsin", "WY": "wyoming",
+              "PR": "puerto-rico",
+          }
+
+          ADDRESS_METERS = 80
+          TOWN_METERS = 20_000
+          SAME_STATION_METERS = 45
+          TOWN_KINDS = {"city": 0, "town": 1, "village": 2, "suburb": 3, "hamlet": 4}
+
+
+          def meters(lat1, lon1, lat2, lon2):
+              dy = (lat2 - lat1) * 111_320
+              dx = (lon2 - lon1) * 111_320 * math.cos(math.radians((lat1 + lat2) / 2))
+              return math.hypot(dx, dy)
+
+
+          def spot(obj):
+              """A point's location, or the middle of an outline's points."""
+              if isinstance(obj, osmium.osm.Node):
+                  return (obj.location.lat, obj.location.lon) if obj.location.valid() else None
+              lats, lons = [], []
+              for node in obj.nodes:
+                  if node.location.valid():
+                      lats.append(node.location.lat)
+                      lons.append(node.location.lon)
+              if not lats:
+                  return None
+              return sum(lats) / len(lats), sum(lons) / len(lons)
+
+
+          def wanted(tags):
+              if tags.get("access") in ("private", "no"):
+                  return False
+              if any(key in tags for key in ("disused:amenity", "abandoned:amenity", "demolished")):
+                  return False
+              if tags.get("boat") == "yes" and tags.get("motorcar") != "yes":
+                  return False   # a marina's fuel dock
+              return True
+
+
+          def street_address(tags):
+              number, street = tags.get("addr:housenumber", ""), tags.get("addr:street", "")
+              return f"{number} {street}".strip() if number and street else ""
+
+
+          class Grid:
+              def __init__(self, size):
+                  self.size = size
+                  self.cells = {}
+
+              def key(self, lat, lon):
+                  return int(math.floor(lat / self.size)), int(math.floor(lon / self.size))
+
+              def add(self, lat, lon, item):
+                  self.cells.setdefault(self.key(lat, lon), []).append(item)
+
+              def near(self, lat, lon, reach=1):
+                  y, x = self.key(lat, lon)
+                  for dy in range(-reach, reach + 1):
+                      for dx in range(-reach, reach + 1):
+                          yield from self.cells.get((y + dy, x + dx), ())
+
+
+          def main(code, pbf, out):
+              stations = []
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY) \
+                      .with_locations().with_filter(osmium.filter.TagFilter(("amenity", "fuel"))):
+                  tags = {tag.k: tag.v for tag in obj.tags}
+                  if not wanted(tags):
+                      continue
+                  where = spot(obj)
+                  if where is None:
+                      continue
+                  brand = tags.get("brand", "")
+                  stations.append({
+                      "lat": where[0], "lon": where[1],
+                      "name": tags.get("name") or brand or tags.get("operator") or "Gas Station",
+                      "brand": brand,
+                      "address": street_address(tags),
+                      "city": tags.get("addr:city", ""),
+                      "node": isinstance(obj, osmium.osm.Node),
+                  })
+              print(f"{code}: {len(stations)} amenity=fuel found")
+
+              # A station drawn twice (a point inside its outline): keep one, the
+              # one with more filled in.
+              stations.sort(key=lambda s: (-(bool(s["address"]) + bool(s["brand"]) + bool(s["city"])), not s["node"]))
+              kept, grid = [], Grid(0.001)
+              for station in stations:
+                  twin = any(
+                      meters(station["lat"], station["lon"], other["lat"], other["lon"]) <= SAME_STATION_METERS
+                      and (other["name"].lower() == station["name"].lower() or station["name"] == "Gas Station"
+                           or other["name"] == "Gas Station")
+                      for other in grid.near(station["lat"], station["lon"])
+                  )
+                  if not twin:
+                      kept.append(station)
+                      grid.add(station["lat"], station["lon"], station)
+              print(f"{code}: {len(kept)} after drawn-twice ones")
+
+              # Closest address for ones without one; closest town for every one
+              # without a town.
+              no_address = Grid(0.001)
+              no_town = Grid(0.1)
+              for station in kept:
+                  if not station["address"]:
+                      no_address.add(station["lat"], station["lon"], station)
+                      station["_address_meters"] = ADDRESS_METERS
+                  if not station["city"]:
+                      no_town.add(station["lat"], station["lon"], station)
+                      station["_town_score"] = float("inf")
+
+              if no_address.cells or no_town.cells:
+                  for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY) \
+                          .with_locations().with_filter(osmium.filter.KeyFilter("addr:housenumber", "place")):
+                      tags = {tag.k: tag.v for tag in obj.tags}
+                      place = tags.get("place")
+                      address = street_address(tags)
+                      if not address and not (place in TOWN_KINDS and tags.get("name")):
+                          continue
+                      where = spot(obj)
+                      if where is None:
+                          continue
+                      lat, lon = where
+                      if address:
+                          for station in no_address.near(lat, lon):
+                              distance = meters(lat, lon, station["lat"], station["lon"])
+                              if distance < station["_address_meters"]:
+                                  station["_address_meters"] = distance
+                                  station["address"] = address
+                                  if tags.get("addr:city"):
+                                      station["_address_city"] = tags["addr:city"]
+                      if place in TOWN_KINDS and tags.get("name") and isinstance(obj, osmium.osm.Node):
+                          # Closest, with a bigger town winning over a closer hamlet.
+                          weight = 1 + 0.25 * TOWN_KINDS[place]
+                          for station in no_town.near(lat, lon, reach=2):
+                              distance = meters(lat, lon, station["lat"], station["lon"])
+                              if distance <= TOWN_METERS and distance * weight < station["_town_score"]:
+                                  station["_town_score"] = distance * weight
+                                  station["_town_name"] = tags["name"]
+
+              filled_addresses = sum(1 for s in kept if s.get("_address_meters", ADDRESS_METERS) < ADDRESS_METERS)
+              rows = []
+              for station in kept:
+                  city = station["city"] or station.get("_address_city") or station.get("_town_name", "")
+                  rows.append([round(station["lat"], 6), round(station["lon"], 6), station["name"],
+                               station["brand"], station["address"], city])
+              rows.sort(key=lambda row: (-row[0], row[1]))
+              print(f"{code}: {filled_addresses} addresses filled from the closest address; "
+                    f"{sum(1 for r in rows if r[4])} of {len(rows)} have an address, "
+                    f"{sum(1 for r in rows if r[5])} a town")
+
+              with open(out, "w") as f:
+                  json.dump({
+                      "updated": datetime.date.today().isoformat(),
+                      "state": code,
+                      "source": "© OpenStreetMap contributors (ODbL)",
+                      "stations": rows,
+                  }, f, separators=(",", ":"), ensure_ascii=False)
+
+
+          if __name__ == "__main__":
+              if len(sys.argv) == 3 and sys.argv[1] == "--slug":
+                  slug = SLUGS.get(sys.argv[2].upper())
+                  if not slug:
+                      sys.exit(f"Unknown state code {sys.argv[2]}")
+                  print(slug)
+              elif len(sys.argv) == 4:
+                  main(sys.argv[1].upper(), sys.argv[2], sys.argv[3])
+              else:
+                  sys.exit(__doc__)
+          PY
+
+      - name: Build and upload each state
+        env:
+          STATES: ${{ inputs.states || 'CA' }}
+        run: |
+          set -euo pipefail
+          retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "Retrying ($i)…"; sleep 20; done; return 1; }
+          for code in $(echo "$STATES" | tr ',' ' '); do
+            code=$(echo "$code" | tr '[:lower:]' '[:upper:]')
+            slug=$(/tmp/osm/bin/python -I build_gas_stations.py --slug "$code")
+            echo "::group::$code ($slug)"
+            retry curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o state.osm.pbf \
+              "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf"
+            ls -la state.osm.pbf
+            /tmp/osm/bin/python -I build_gas_stations.py "$code" state.osm.pbf "gas-stations-$code.json"
+            ls -la "gas-stations-$code.json"
+            retry gh release upload gas-stations "gas-stations-$code.json" -R "$REPO" --clobber
+            count=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['stations']))" "gas-stations-$code.json")
+            echo "**$code:** $count gas stations" >> "$GITHUB_STEP_SUMMARY"
+            rm -f state.osm.pbf
+            echo "::endgroup::"
+          done
