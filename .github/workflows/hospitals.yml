@@ -1,0 +1,373 @@
+# Every hospital by state or province, from OpenStreetMap, for FindMap's
+# map: the 🏥 on the map comes from these lists. One file per state /
+# province on the release "hospitals" (hospitals-CA.json…), plus
+# hospitals-index.json (each one's count and area), which the app uses to
+# download the ones around you. Run with "ALL" for the United States and
+# Canada, "US" for the U.S. only, "CANADA" for Canada only, or codes (each
+# is its own job, a few at a time).
+name: Hospital list
+
+on:
+  schedule:
+    # Twice a month, the 4th and 18th: every state already on the release.
+    - cron: "23 12 4,18 * *"
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "ALL (U.S. + Canada), US, CANADA, or codes comma-separated (CA, NV, ON, BC…)"
+        type: string
+        default: "CA"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hospitals
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      states: ${{ steps.pick.outputs.states }}
+    steps:
+      - name: Make sure the release exists
+        run: |
+          gh release view hospitals -R "$REPO" >/dev/null 2>&1 || \
+            gh release create hospitals -R "$REPO" --title "Hospital list" \
+              --notes "Every hospital by state for FindMap's map, from OpenStreetMap (© OpenStreetMap contributors, ODbL)."
+
+      - name: Which states
+        id: pick
+        env:
+          INPUT_STATES: ${{ inputs.states }}
+        run: |
+          set -euo pipefail
+          us="AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR"
+          # Canada's provinces and territories (none share a U.S. code).
+          canada="AB BC MB NB NL NS NT NU ON PE QC SK YT"
+          all="$us $canada"
+          wanted="$INPUT_STATES"
+          if [ -z "$wanted" ]; then
+            # The twice-a-month run: every state already on the release.
+            wanted=$(gh release view hospitals -R "$REPO" --json assets -q '.assets[].name' \
+              | sed -n 's/^hospitals-\([A-Z][A-Z]\)\.json$/\1/p' | tr '\n' ' ')
+            [ -n "$wanted" ] || wanted="CA"
+          fi
+          wanted=$(echo "$wanted" | tr '[:lower:]' '[:upper:]' | tr ',' ' ')
+          case "$(echo "$wanted" | xargs)" in
+            ALL) wanted="$all" ;;
+            US|USA) wanted="$us" ;;
+            CANADA|CA-ALL) wanted="$canada" ;;
+          esac
+          for code in $wanted; do
+            case " $all " in *" $code "*) ;; *) echo "::error::Unknown state code $code"; exit 1 ;; esac
+          done
+          states=$(python3 -c "import json,sys; print(json.dumps(sorted(set(sys.argv[1].split()))))" "$wanted")
+          echo "states=$states" >> "$GITHUB_OUTPUT"
+          echo "States: $states" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # A few at a time, to go easy on Geofabrik's downloads.
+      max-parallel: 6
+      matrix:
+        code: ${{ fromJSON(needs.plan.outputs.states) }}
+    steps:
+      - name: Tools
+        run: |
+          # Its own Python (python3 -I skips packages pip puts in the
+          # user's folder).
+          python3 -m venv /tmp/osm || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv && python3 -m venv /tmp/osm
+          }
+          /tmp/osm/bin/pip install --quiet osmium
+          /tmp/osm/bin/python -I -c "import osmium" && echo "pyosmium ready"
+
+      - name: Write the builder
+        run: |
+          cat > build_hospitals.py <<'PY'
+          """Every hospital in a state or province, from OpenStreetMap, for FindMap's map.
+
+          usage: build_hospitals.py --slug CODE        (prints Geofabrik's path)
+                 build_hospitals.py CODE state.osm.pbf out.json
+
+          Hospitals are amenity=hospital or healthcare=hospital (points and
+          building or campus outlines). Ones without an address get the closest
+          address within 150 m; ones without a town get the closest town. Closed
+          ones are left out, and a hospital drawn twice (a point and its campus)
+          is kept once.
+
+          Output: {"updated", "state", "source", "hospitals": [[lat, lon, name,
+          operator, address, city, emergency, phone], ...]} north to south.
+          emergency: 1 has an emergency room, 0 says it doesn't, -1 not known.
+          """
+          import datetime
+          import json
+          import math
+          import sys
+
+          import osmium
+
+          SLUGS = {
+              "AL": "us/alabama", "AK": "us/alaska", "AZ": "us/arizona", "AR": "us/arkansas", "CA": "us/california",
+              "CO": "us/colorado", "CT": "us/connecticut", "DE": "us/delaware", "DC": "us/district-of-columbia",
+              "FL": "us/florida", "GA": "us/georgia", "HI": "us/hawaii", "ID": "us/idaho", "IL": "us/illinois",
+              "IN": "us/indiana", "IA": "us/iowa", "KS": "us/kansas", "KY": "us/kentucky", "LA": "us/louisiana",
+              "ME": "us/maine", "MD": "us/maryland", "MA": "us/massachusetts", "MI": "us/michigan", "MN": "us/minnesota",
+              "MS": "us/mississippi", "MO": "us/missouri", "MT": "us/montana", "NE": "us/nebraska", "NV": "us/nevada",
+              "NH": "us/new-hampshire", "NJ": "us/new-jersey", "NM": "us/new-mexico", "NY": "us/new-york",
+              "NC": "us/north-carolina", "ND": "us/north-dakota", "OH": "us/ohio", "OK": "us/oklahoma", "OR": "us/oregon",
+              "PA": "us/pennsylvania", "RI": "us/rhode-island", "SC": "us/south-carolina", "SD": "us/south-dakota",
+              "TN": "us/tennessee", "TX": "us/texas", "UT": "us/utah", "VT": "us/vermont", "VA": "us/virginia",
+              "WA": "us/washington", "WV": "us/west-virginia", "WI": "us/wisconsin", "WY": "us/wyoming",
+              "PR": "us/puerto-rico",
+              # Canada
+              "AB": "canada/alberta", "BC": "canada/british-columbia", "MB": "canada/manitoba",
+              "NB": "canada/new-brunswick", "NL": "canada/newfoundland-and-labrador",
+              "NT": "canada/northwest-territories", "NS": "canada/nova-scotia", "NU": "canada/nunavut",
+              "ON": "canada/ontario", "PE": "canada/prince-edward-island", "QC": "canada/quebec",
+              "SK": "canada/saskatchewan", "YT": "canada/yukon",
+          }
+
+          ADDRESS_METERS = 150
+          TOWN_METERS = 20_000
+          SAME_HOSPITAL_METERS = 250
+          TOWN_KINDS = {"city": 0, "town": 1, "village": 2, "suburb": 3, "hamlet": 4}
+
+
+          def meters(lat1, lon1, lat2, lon2):
+              dy = (lat2 - lat1) * 111_320
+              dx = (lon2 - lon1) * 111_320 * math.cos(math.radians((lat1 + lat2) / 2))
+              return math.hypot(dx, dy)
+
+
+          def spot(obj):
+              """A point's location, or the middle of an outline's points."""
+              if isinstance(obj, osmium.osm.Node):
+                  return (obj.location.lat, obj.location.lon) if obj.location.valid() else None
+              lats, lons = [], []
+              for node in obj.nodes:
+                  if node.location.valid():
+                      lats.append(node.location.lat)
+                      lons.append(node.location.lon)
+              if not lats:
+                  return None
+              return sum(lats) / len(lats), sum(lons) / len(lons)
+
+
+          def is_hospital(tags):
+              return tags.get("amenity") == "hospital" or tags.get("healthcare") == "hospital"
+
+
+          def wanted(tags):
+              if any(key in tags for key in ("disused:amenity", "abandoned:amenity", "demolished", "was:amenity")):
+                  return False
+              if tags.get("access") in ("private", "no") and tags.get("emergency") != "yes":
+                  return False
+              return True
+
+
+          def emergency(tags):
+              value = tags.get("emergency", "")
+              if value == "yes" or tags.get("healthcare:speciality", "").find("emergency") >= 0:
+                  return 1
+              if value == "no":
+                  return 0
+              return -1
+
+
+          def street_address(tags):
+              number, street = tags.get("addr:housenumber", ""), tags.get("addr:street", "")
+              return f"{number} {street}".strip() if number and street else ""
+
+
+          class Grid:
+              def __init__(self, size):
+                  self.size = size
+                  self.cells = {}
+
+              def key(self, lat, lon):
+                  return int(math.floor(lat / self.size)), int(math.floor(lon / self.size))
+
+              def add(self, lat, lon, item):
+                  self.cells.setdefault(self.key(lat, lon), []).append(item)
+
+              def near(self, lat, lon, reach=1):
+                  y, x = self.key(lat, lon)
+                  for dy in range(-reach, reach + 1):
+                      for dx in range(-reach, reach + 1):
+                          yield from self.cells.get((y + dy, x + dx), ())
+
+
+          def main(code, pbf, out):
+              hospitals = []
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY) \
+                      .with_locations().with_filter(osmium.filter.KeyFilter("amenity", "healthcare")):
+                  tags = {tag.k: tag.v for tag in obj.tags}
+                  if not is_hospital(tags) or not wanted(tags):
+                      continue
+                  where = spot(obj)
+                  if where is None:
+                      continue
+                  hospitals.append({
+                      "lat": where[0], "lon": where[1],
+                      "name": tags.get("name") or tags.get("operator") or "Hospital",
+                      "operator": tags.get("operator", ""),
+                      "address": street_address(tags),
+                      "city": tags.get("addr:city", ""),
+                      "emergency": emergency(tags),
+                      "phone": tags.get("phone") or tags.get("contact:phone") or "",
+                      "node": isinstance(obj, osmium.osm.Node),
+                  })
+              print(f"{code}: {len(hospitals)} hospitals found")
+
+              # Drawn twice (a point inside its campus, or the campus and a
+              # building in it with the same name): keep one, the one with more
+              # filled in.
+              hospitals.sort(key=lambda h: (-(bool(h["address"]) + bool(h["operator"]) + bool(h["city"])
+                                             + (h["emergency"] >= 0) + bool(h["phone"])), not h["node"]))
+              kept, grid = [], Grid(0.005)
+              for hospital in hospitals:
+                  twin = any(
+                      meters(hospital["lat"], hospital["lon"], other["lat"], other["lon"]) <= SAME_HOSPITAL_METERS
+                      and (other["name"].lower() == hospital["name"].lower() or hospital["name"] == "Hospital"
+                           or other["name"] == "Hospital")
+                      for other in grid.near(hospital["lat"], hospital["lon"])
+                  )
+                  if twin:
+                      continue
+                  kept.append(hospital)
+                  grid.add(hospital["lat"], hospital["lon"], hospital)
+              print(f"{code}: {len(kept)} after drawn-twice ones")
+
+              no_address = Grid(0.002)
+              no_town = Grid(0.1)
+              for hospital in kept:
+                  if not hospital["address"]:
+                      no_address.add(hospital["lat"], hospital["lon"], hospital)
+                      hospital["_address_meters"] = ADDRESS_METERS
+                  if not hospital["city"]:
+                      no_town.add(hospital["lat"], hospital["lon"], hospital)
+                      hospital["_town_score"] = float("inf")
+
+              if no_address.cells or no_town.cells:
+                  for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY) \
+                          .with_locations().with_filter(osmium.filter.KeyFilter("addr:housenumber", "place")):
+                      tags = {tag.k: tag.v for tag in obj.tags}
+                      place = tags.get("place")
+                      address = street_address(tags)
+                      if not address and not (place in TOWN_KINDS and tags.get("name")):
+                          continue
+                      where = spot(obj)
+                      if where is None:
+                          continue
+                      lat, lon = where
+                      if address:
+                          for hospital in no_address.near(lat, lon):
+                              distance = meters(lat, lon, hospital["lat"], hospital["lon"])
+                              if distance < hospital["_address_meters"]:
+                                  hospital["_address_meters"] = distance
+                                  hospital["address"] = address
+                                  if tags.get("addr:city"):
+                                      hospital["_address_city"] = tags["addr:city"]
+                      if place in TOWN_KINDS and tags.get("name") and isinstance(obj, osmium.osm.Node):
+                          weight = 1 + 0.25 * TOWN_KINDS[place]
+                          for hospital in no_town.near(lat, lon, reach=2):
+                              distance = meters(lat, lon, hospital["lat"], hospital["lon"])
+                              if distance <= TOWN_METERS and distance * weight < hospital["_town_score"]:
+                                  hospital["_town_score"] = distance * weight
+                                  hospital["_town_name"] = tags["name"]
+
+              rows = []
+              for hospital in kept:
+                  city = hospital["city"] or hospital.get("_address_city") or hospital.get("_town_name", "")
+                  rows.append([round(hospital["lat"], 6), round(hospital["lon"], 6), hospital["name"],
+                               hospital["operator"], hospital["address"], city, hospital["emergency"],
+                               hospital["phone"]])
+              rows.sort(key=lambda row: (-row[0], row[1]))
+              print(f"{code}: {sum(1 for r in rows if r[4])} of {len(rows)} have an address, "
+                    f"{sum(1 for r in rows if r[6] == 1)} say they have an emergency room")
+
+              with open(out, "w") as f:
+                  json.dump({
+                      "updated": datetime.date.today().isoformat(),
+                      "state": code,
+                      "source": "© OpenStreetMap contributors (ODbL)",
+                      "hospitals": rows,
+                  }, f, separators=(",", ":"), ensure_ascii=False)
+
+
+          if __name__ == "__main__":
+              if len(sys.argv) == 3 and sys.argv[1] == "--slug":
+                  slug = SLUGS.get(sys.argv[2].upper())
+                  if not slug:
+                      sys.exit(f"Unknown state or province code {sys.argv[2]}")
+                  print(slug)
+              elif len(sys.argv) == 4:
+                  main(sys.argv[1].upper(), sys.argv[2], sys.argv[3])
+              else:
+                  sys.exit(__doc__)
+          PY
+
+      - name: Build and upload ${{ matrix.code }}
+        env:
+          CODE: ${{ matrix.code }}
+        run: |
+          set -euo pipefail
+          retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "Retrying ($i)…"; sleep 20; done; return 1; }
+          slug=$(/tmp/osm/bin/python -I build_hospitals.py --slug "$CODE")
+          retry curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o state.osm.pbf \
+            "https://download.geofabrik.de/north-america/$slug-latest.osm.pbf"
+          ls -la state.osm.pbf
+          /tmp/osm/bin/python -I build_hospitals.py "$CODE" state.osm.pbf "hospitals-$CODE.json"
+          ls -la "hospitals-$CODE.json"
+          retry gh release upload hospitals "hospitals-$CODE.json" -R "$REPO" --clobber
+          count=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['hospitals']))" "hospitals-$CODE.json")
+          echo "**$CODE:** $count hospitals" >> "$GITHUB_STEP_SUMMARY"
+
+  index:
+    # After the states (even if one failed): the list of states, their
+    # counts and areas, from every state file on the release.
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Make the index
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh release download hospitals -R "$REPO" -p 'hospitals-??.json' -D assets --clobber
+          python3 - <<'PY'
+          import datetime, glob, json
+          states = {}
+          for path in sorted(glob.glob("assets/hospitals-??.json")):
+              data = json.load(open(path))
+              rows = data.get("hospitals") or []
+              if not rows:
+                  continue
+              lats = [row[0] for row in rows]
+              lons = [row[1] for row in rows]
+              states[data["state"]] = {
+                  "count": len(rows),
+                  "updated": data.get("updated", ""),
+                  "bbox": [round(min(lats), 3), round(min(lons), 3), round(max(lats), 3), round(max(lons), 3)],
+              }
+          json.dump({"updated": datetime.date.today().isoformat(), "states": states},
+                    open("hospitals-index.json", "w"), separators=(",", ":"))
+          total = sum(state["count"] for state in states.values())
+          print(f"{len(states)} states, {total} hospitals")
+          with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"**Index:** {len(states)} states, {total} hospitals\n")
+          PY
+          gh release upload hospitals hospitals-index.json -R "$REPO" --clobber
