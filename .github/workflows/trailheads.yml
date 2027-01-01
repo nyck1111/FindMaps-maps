@@ -1,0 +1,360 @@
+# Every hiking trailhead by state or province, from OpenStreetMap, for
+# FindMap's Hikes near you and the 🥾 on the map: trailheads, and the start
+# of each named hiking trail (with its length and how hard it is, when
+# OpenStreetMap says). One file per state / province on the release
+# "trailheads" (trailheads-CA.json…), plus trailheads-index.json (each
+# one's count and area), which the app uses to download the ones around
+# you. Run with "ALL" for the United States and Canada, "US" for the U.S.
+# only, "CANADA" for Canada only, or codes (each is its own job, a few at
+# a time).
+name: Trailhead list
+
+on:
+  schedule:
+    # Twice a month, the 6th and 20th: every state already on the release.
+    - cron: "41 12 6,20 * *"
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "ALL (U.S. + Canada), US, CANADA, or codes comma-separated (CA, NV, ON, BC…)"
+        type: string
+        default: "CA"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trailheads
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      states: ${{ steps.pick.outputs.states }}
+    steps:
+      - name: Make sure the release exists
+        run: |
+          gh release view trailheads -R "$REPO" >/dev/null 2>&1 || \
+            gh release create trailheads -R "$REPO" --title "Trailhead list" \
+              --notes "Every hiking trailhead by state for FindMap's map, from OpenStreetMap (© OpenStreetMap contributors, ODbL)."
+
+      - name: Which states
+        id: pick
+        env:
+          INPUT_STATES: ${{ inputs.states }}
+        run: |
+          set -euo pipefail
+          us="AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR"
+          # Canada's provinces and territories (none share a U.S. code).
+          canada="AB BC MB NB NL NS NT NU ON PE QC SK YT"
+          all="$us $canada"
+          wanted="$INPUT_STATES"
+          if [ -z "$wanted" ]; then
+            # The twice-a-month run: every state already on the release.
+            wanted=$(gh release view trailheads -R "$REPO" --json assets -q '.assets[].name' \
+              | sed -n 's/^trailheads-\([A-Z][A-Z]\)\.json$/\1/p' | tr '\n' ' ')
+            [ -n "$wanted" ] || wanted="CA"
+          fi
+          wanted=$(echo "$wanted" | tr '[:lower:]' '[:upper:]' | tr ',' ' ')
+          case "$(echo "$wanted" | xargs)" in
+            ALL) wanted="$all" ;;
+            US|USA) wanted="$us" ;;
+            CANADA|CA-ALL) wanted="$canada" ;;
+          esac
+          for code in $wanted; do
+            case " $all " in *" $code "*) ;; *) echo "::error::Unknown state code $code"; exit 1 ;; esac
+          done
+          states=$(python3 -c "import json,sys; print(json.dumps(sorted(set(sys.argv[1].split()))))" "$wanted")
+          echo "states=$states" >> "$GITHUB_OUTPUT"
+          echo "States: $states" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # A few at a time, to go easy on Geofabrik's downloads.
+      max-parallel: 6
+      matrix:
+        code: ${{ fromJSON(needs.plan.outputs.states) }}
+    steps:
+      - name: Tools
+        run: |
+          # Its own Python (python3 -I skips packages pip puts in the
+          # user's folder).
+          python3 -m venv /tmp/osm || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv && python3 -m venv /tmp/osm
+          }
+          /tmp/osm/bin/pip install --quiet osmium
+          /tmp/osm/bin/python -I -c "import osmium" && echo "pyosmium ready"
+
+      - name: Write the builder
+        run: |
+          cat > build_trailheads.py <<'PY'
+          """Every hiking trailhead in a state or province, from OpenStreetMap, for FindMap.
+
+          usage: build_trailheads.py --slug CODE        (prints Geofabrik's path)
+                 build_trailheads.py CODE state.osm.pbf out.json
+
+          Two kinds:
+            0  a trailhead (highway=trailhead), with the named hiking trail that
+               starts there when there is one within 300 m;
+            1  the start of a named hiking trail (route=hiking or foot) that has no
+               trailhead mapped.
+          Each gets the trail's length (its ways added up) and how hard it is
+          (OpenStreetMap's sac_scale on its paths: the hardest one), when known,
+          and the closest town.
+
+          Output: {"updated", "state", "source", "trailheads": [[lat, lon, name,
+          trail, kind, length_m, difficulty, town], ...]} north to south.
+          difficulty: 1 easy, 2 moderate, 3 hard, 4 experts only, 0 not known.
+          """
+          import datetime
+          import json
+          import math
+          import sys
+
+          import osmium
+
+          SLUGS = {
+              "AL": "us/alabama", "AK": "us/alaska", "AZ": "us/arizona", "AR": "us/arkansas", "CA": "us/california",
+              "CO": "us/colorado", "CT": "us/connecticut", "DE": "us/delaware", "DC": "us/district-of-columbia",
+              "FL": "us/florida", "GA": "us/georgia", "HI": "us/hawaii", "ID": "us/idaho", "IL": "us/illinois",
+              "IN": "us/indiana", "IA": "us/iowa", "KS": "us/kansas", "KY": "us/kentucky", "LA": "us/louisiana",
+              "ME": "us/maine", "MD": "us/maryland", "MA": "us/massachusetts", "MI": "us/michigan", "MN": "us/minnesota",
+              "MS": "us/mississippi", "MO": "us/missouri", "MT": "us/montana", "NE": "us/nebraska", "NV": "us/nevada",
+              "NH": "us/new-hampshire", "NJ": "us/new-jersey", "NM": "us/new-mexico", "NY": "us/new-york",
+              "NC": "us/north-carolina", "ND": "us/north-dakota", "OH": "us/ohio", "OK": "us/oklahoma", "OR": "us/oregon",
+              "PA": "us/pennsylvania", "RI": "us/rhode-island", "SC": "us/south-carolina", "SD": "us/south-dakota",
+              "TN": "us/tennessee", "TX": "us/texas", "UT": "us/utah", "VT": "us/vermont", "VA": "us/virginia",
+              "WA": "us/washington", "WV": "us/west-virginia", "WI": "us/wisconsin", "WY": "us/wyoming",
+              "PR": "us/puerto-rico",
+              # Canada
+              "AB": "canada/alberta", "BC": "canada/british-columbia", "MB": "canada/manitoba",
+              "NB": "canada/new-brunswick", "NL": "canada/newfoundland-and-labrador",
+              "NT": "canada/northwest-territories", "NS": "canada/nova-scotia", "NU": "canada/nunavut",
+              "ON": "canada/ontario", "PE": "canada/prince-edward-island", "QC": "canada/quebec",
+              "SK": "canada/saskatchewan", "YT": "canada/yukon",
+          }
+
+          ATTACH_METERS = 300
+          SAME_TRAILHEAD_METERS = 60
+          TOWN_METERS = 30_000
+          TOWN_KINDS = {"city": 0, "town": 1, "village": 2, "suburb": 3, "hamlet": 4}
+          SAC = {
+              "hiking": 1, "mountain_hiking": 2, "demanding_mountain_hiking": 3,
+              "alpine_hiking": 4, "demanding_alpine_hiking": 4, "difficult_alpine_hiking": 4,
+          }
+
+
+          def meters(lat1, lon1, lat2, lon2):
+              dy = (lat2 - lat1) * 111_320
+              dx = (lon2 - lon1) * 111_320 * math.cos(math.radians((lat1 + lat2) / 2))
+              return math.hypot(dx, dy)
+
+
+          class Grid:
+              def __init__(self, size):
+                  self.size = size
+                  self.cells = {}
+
+              def key(self, lat, lon):
+                  return int(math.floor(lat / self.size)), int(math.floor(lon / self.size))
+
+              def add(self, lat, lon, item):
+                  self.cells.setdefault(self.key(lat, lon), []).append(item)
+
+              def near(self, lat, lon, reach=1):
+                  y, x = self.key(lat, lon)
+                  for dy in range(-reach, reach + 1):
+                      for dx in range(-reach, reach + 1):
+                          yield from self.cells.get((y + dy, x + dx), ())
+
+
+          def main(code, pbf, out):
+              # 1. Named hiking trails (route relations) and their ways.
+              routes = []
+              wanted_ways = set()
+              for rel in osmium.FileProcessor(pbf, osmium.osm.RELATION) \
+                      .with_filter(osmium.filter.TagFilter(("route", "hiking"), ("route", "foot"))):
+                  name = rel.tags.get("name") or rel.tags.get("ref")
+                  if not name or rel.tags.get("state") == "proposed":
+                      continue
+                  ways = [m.ref for m in rel.members if m.type == "w"]
+                  if not ways:
+                      continue
+                  routes.append({"name": name, "ways": ways, "sac": SAC.get(rel.tags.get("sac_scale", ""), 0)})
+                  wanted_ways.update(ways)
+              print(f"{code}: {len(routes)} named hiking trails", flush=True)
+
+              # 2. Trailheads, and the trails' ways (length, ends, how hard).
+              trailheads = []
+              way_info = {}
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY) \
+                      .with_locations().with_filter(osmium.filter.KeyFilter("highway")):
+                  highway = obj.tags.get("highway")
+                  if highway == "trailhead":
+                      if obj.tags.get("access") in ("private", "no"):
+                          continue
+                      if isinstance(obj, osmium.osm.Node):
+                          if not obj.location.valid():
+                              continue
+                          where = (obj.location.lat, obj.location.lon)
+                      else:
+                          points = [(n.location.lat, n.location.lon) for n in obj.nodes if n.location.valid()]
+                          if not points:
+                              continue
+                          where = (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
+                      trailheads.append({"lat": where[0], "lon": where[1], "name": obj.tags.get("name", ""),
+                                         "trail": "", "length": 0, "difficulty": 0})
+                      continue
+                  if isinstance(obj, osmium.osm.Way) and obj.id in wanted_ways:
+                      points = [(n.location.lat, n.location.lon) for n in obj.nodes if n.location.valid()]
+                      if len(points) < 2:
+                          continue
+                      length = sum(meters(*a, *b) for a, b in zip(points, points[1:]))
+                      way_info[obj.id] = (points[0], points[-1], length, SAC.get(obj.tags.get("sac_scale", ""), 0))
+              print(f"{code}: {len(trailheads)} trailheads", flush=True)
+
+              # Trailheads drawn twice (a point and an area): keep one.
+              kept, grid = [], Grid(0.002)
+              for trailhead in sorted(trailheads, key=lambda t: not t["name"]):
+                  if any(meters(trailhead["lat"], trailhead["lon"], o["lat"], o["lon"]) <= SAME_TRAILHEAD_METERS
+                         for o in grid.near(trailhead["lat"], trailhead["lon"])):
+                      continue
+                  kept.append(trailhead)
+                  grid.add(trailhead["lat"], trailhead["lon"], trailhead)
+              trailheads = kept
+
+              # 3. Each trail: at a trailhead near one of its ends, or its own start.
+              starts = []
+              for route in routes:
+                  infos = [way_info[w] for w in route["ways"] if w in way_info]
+                  if not infos:
+                      continue
+                  length = sum(info[2] for info in infos)
+                  difficulty = max([route["sac"]] + [info[3] for info in infos])
+                  ends = [info[0] for info in infos] + [info[1] for info in infos]
+                  best, best_meters = None, ATTACH_METERS
+                  for lat, lon in ends:
+                      for trailhead in grid.near(lat, lon, reach=1):
+                          distance = meters(lat, lon, trailhead["lat"], trailhead["lon"])
+                          if distance < best_meters:
+                              best, best_meters = trailhead, distance
+                  if best is not None:
+                      # The trailhead's trail: the longest one starting there.
+                      if length > best["length"]:
+                          best["trail"], best["length"] = route["name"], length
+                          best["difficulty"] = max(best["difficulty"], difficulty)
+                      continue
+                  first = infos[0][0]
+                  starts.append({"lat": first[0], "lon": first[1], "name": route["name"], "trail": route["name"],
+                                 "length": length, "difficulty": difficulty, "kind": 1})
+
+              rows = [dict(t, kind=0) for t in trailheads] + starts
+              for row in rows:
+                  if not row["name"]:
+                      row["name"] = f"{row['trail']} Trailhead" if row["trail"] else "Trailhead"
+
+              # 4. The closest town to each.
+              towns = Grid(0.2)
+              for obj in osmium.FileProcessor(pbf, osmium.osm.NODE).with_filter(osmium.filter.KeyFilter("place")):
+                  place = obj.tags.get("place")
+                  if place in TOWN_KINDS and obj.tags.get("name") and obj.location.valid():
+                      towns.add(obj.location.lat, obj.location.lon, (obj.location.lat, obj.location.lon,
+                                                                    obj.tags["name"], TOWN_KINDS[place]))
+              for row in rows:
+                  best, best_score = "", float("inf")
+                  for lat, lon, name, kind in towns.near(row["lat"], row["lon"], reach=1):
+                      distance = meters(lat, lon, row["lat"], row["lon"])
+                      score = distance * (1 + 0.25 * kind)
+                      if distance <= TOWN_METERS and score < best_score:
+                          best, best_score = name, score
+                  row["town"] = best
+
+              out_rows = [[round(r["lat"], 6), round(r["lon"], 6), r["name"], r["trail"], r["kind"],
+                           int(round(r["length"])), r["difficulty"], r["town"]] for r in rows]
+              out_rows.sort(key=lambda row: (-row[0], row[1]))
+              print(f"{code}: {len(out_rows)} in all ({len(trailheads)} trailheads, {len(starts)} trail starts); "
+                    f"{sum(1 for r in out_rows if r[5])} with a length, {sum(1 for r in out_rows if r[6])} with a difficulty")
+
+              with open(out, "w") as f:
+                  json.dump({
+                      "updated": datetime.date.today().isoformat(),
+                      "state": code,
+                      "source": "© OpenStreetMap contributors (ODbL)",
+                      "trailheads": out_rows,
+                  }, f, separators=(",", ":"), ensure_ascii=False)
+
+
+          if __name__ == "__main__":
+              if len(sys.argv) == 3 and sys.argv[1] == "--slug":
+                  slug = SLUGS.get(sys.argv[2].upper())
+                  if not slug:
+                      sys.exit(f"Unknown state or province code {sys.argv[2]}")
+                  print(slug)
+              elif len(sys.argv) == 4:
+                  main(sys.argv[1].upper(), sys.argv[2], sys.argv[3])
+              else:
+                  sys.exit(__doc__)
+          PY
+
+      - name: Build and upload ${{ matrix.code }}
+        env:
+          CODE: ${{ matrix.code }}
+        run: |
+          set -euo pipefail
+          retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "Retrying ($i)…"; sleep 20; done; return 1; }
+          slug=$(/tmp/osm/bin/python -I build_trailheads.py --slug "$CODE")
+          retry curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o state.osm.pbf \
+            "https://download.geofabrik.de/north-america/$slug-latest.osm.pbf"
+          ls -la state.osm.pbf
+          /tmp/osm/bin/python -I build_trailheads.py "$CODE" state.osm.pbf "trailheads-$CODE.json"
+          ls -la "trailheads-$CODE.json"
+          retry gh release upload trailheads "trailheads-$CODE.json" -R "$REPO" --clobber
+          count=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['trailheads']))" "trailheads-$CODE.json")
+          echo "**$CODE:** $count trailheads and trail starts" >> "$GITHUB_STEP_SUMMARY"
+
+  index:
+    # After the states (even if one failed): the list of states, their
+    # counts and areas, from every state file on the release.
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Make the index
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh release download trailheads -R "$REPO" -p 'trailheads-??.json' -D assets --clobber
+          python3 - <<'PY'
+          import datetime, glob, json
+          states = {}
+          for path in sorted(glob.glob("assets/trailheads-??.json")):
+              data = json.load(open(path))
+              rows = data.get("trailheads") or []
+              if not rows:
+                  continue
+              lats = [row[0] for row in rows]
+              lons = [row[1] for row in rows]
+              states[data["state"]] = {
+                  "count": len(rows),
+                  "updated": data.get("updated", ""),
+                  "bbox": [round(min(lats), 3), round(min(lons), 3), round(max(lats), 3), round(max(lons), 3)],
+              }
+          json.dump({"updated": datetime.date.today().isoformat(), "states": states},
+                    open("trailheads-index.json", "w"), separators=(",", ":"))
+          total = sum(state["count"] for state in states.values())
+          print(f"{len(states)} states, {total} trailheads")
+          with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"**Index:** {len(states)} states, {total} trailheads\n")
+          PY
+          gh release upload trailheads trailheads-index.json -R "$REPO" --clobber
