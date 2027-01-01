@@ -1,19 +1,22 @@
-# Every ATM in a state (California to start), from OpenStreetMap, for
-# FindMap's map: the 🏧 on the map comes from this list. ATMs mapped on
-# their own, places that say they have one, and likely ones (banks, and
-# chains like 7-Eleven, Circle K, Chevron, Safeway, CVS). Goes on the
-# release "atms" as atms-CA.json (one file per state); the app downloads
-# it and checks for a new one every two weeks.
+# Every ATM by state or province, from OpenStreetMap, for FindMap's map:
+# the 🏧 on the map comes from these lists. ATMs mapped on their own,
+# places that say they have one, and likely ones (banks, and chains like
+# 7-Eleven, Circle K, Chevron, Safeway, CVS). One file per state /
+# province on the release "atms" (atms-CA.json…), plus atms-index.json
+# (each one's count and area), which the app uses to download the ones
+# around you. Run with "ALL" for the United States and Canada, "US" for
+# the U.S. only, "CANADA" for Canada only, or codes (each is its own job,
+# a few at a time).
 name: ATM list
 
 on:
   schedule:
-    # Twice a month, the 3rd and 17th.
+    # Twice a month, the 3rd and 17th: every state already on the release.
     - cron: "53 11 3,17 * *"
   workflow_dispatch:
     inputs:
       states:
-        description: "State codes, comma-separated (CA, NV, AZ…)"
+        description: "ALL (U.S. + Canada), US, CANADA, or codes comma-separated (CA, NV, ON, BC…)"
         type: string
         default: "CA"
 
@@ -29,9 +32,11 @@ env:
   REPO: ${{ github.repository }}
 
 jobs:
-  build:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 10
+    outputs:
+      states: ${{ steps.pick.outputs.states }}
     steps:
       - name: Make sure the release exists
         run: |
@@ -39,6 +44,47 @@ jobs:
             gh release create atms -R "$REPO" --title "ATM list" \
               --notes "Every ATM by state for FindMap's map, from OpenStreetMap (© OpenStreetMap contributors, ODbL)."
 
+      - name: Which states
+        id: pick
+        env:
+          INPUT_STATES: ${{ inputs.states }}
+        run: |
+          set -euo pipefail
+          us="AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY PR"
+          # Canada's provinces and territories (none share a U.S. code).
+          canada="AB BC MB NB NL NS NT NU ON PE QC SK YT"
+          all="$us $canada"
+          wanted="$INPUT_STATES"
+          if [ -z "$wanted" ]; then
+            # The twice-a-month run: every state already on the release.
+            wanted=$(gh release view atms -R "$REPO" --json assets -q '.assets[].name' \
+              | sed -n 's/^atms-\([A-Z][A-Z]\)\.json$/\1/p' | tr '\n' ' ')
+            [ -n "$wanted" ] || wanted="CA"
+          fi
+          wanted=$(echo "$wanted" | tr '[:lower:]' '[:upper:]' | tr ',' ' ')
+          case "$(echo "$wanted" | xargs)" in
+            ALL) wanted="$all" ;;
+            US|USA) wanted="$us" ;;
+            CANADA|CA-ALL) wanted="$canada" ;;
+          esac
+          for code in $wanted; do
+            case " $all " in *" $code "*) ;; *) echo "::error::Unknown state code $code"; exit 1 ;; esac
+          done
+          states=$(python3 -c "import json,sys; print(json.dumps(sorted(set(sys.argv[1].split()))))" "$wanted")
+          echo "states=$states" >> "$GITHUB_OUTPUT"
+          echo "States: $states" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # A few at a time, to go easy on Geofabrik's downloads.
+      max-parallel: 6
+      matrix:
+        code: ${{ fromJSON(needs.plan.outputs.states) }}
+    steps:
       - name: Tools
         run: |
           # Its own Python (python3 -I skips packages pip puts in the
@@ -52,9 +98,9 @@ jobs:
       - name: Write the builder
         run: |
           cat > build_atms.py <<'PY'
-          """Every ATM in a state, from OpenStreetMap, for FindMap's map.
+          """Every ATM in a state or province, from OpenStreetMap, for FindMap's map.
 
-          usage: build_atms.py --slug CODE        (prints Geofabrik's name)
+          usage: build_atms.py --slug CODE        (prints Geofabrik's path)
                  build_atms.py CODE state.osm.pbf out.json
 
           Three kinds, best first:
@@ -80,18 +126,24 @@ jobs:
           import sys
 
           SLUGS = {
-              "AL": "alabama", "AK": "alaska", "AZ": "arizona", "AR": "arkansas", "CA": "california",
-              "CO": "colorado", "CT": "connecticut", "DE": "delaware", "DC": "district-of-columbia",
-              "FL": "florida", "GA": "georgia", "HI": "hawaii", "ID": "idaho", "IL": "illinois",
-              "IN": "indiana", "IA": "iowa", "KS": "kansas", "KY": "kentucky", "LA": "louisiana",
-              "ME": "maine", "MD": "maryland", "MA": "massachusetts", "MI": "michigan", "MN": "minnesota",
-              "MS": "mississippi", "MO": "missouri", "MT": "montana", "NE": "nebraska", "NV": "nevada",
-              "NH": "new-hampshire", "NJ": "new-jersey", "NM": "new-mexico", "NY": "new-york",
-              "NC": "north-carolina", "ND": "north-dakota", "OH": "ohio", "OK": "oklahoma", "OR": "oregon",
-              "PA": "pennsylvania", "RI": "rhode-island", "SC": "south-carolina", "SD": "south-dakota",
-              "TN": "tennessee", "TX": "texas", "UT": "utah", "VT": "vermont", "VA": "virginia",
-              "WA": "washington", "WV": "west-virginia", "WI": "wisconsin", "WY": "wyoming",
-              "PR": "puerto-rico",
+              "AL": "us/alabama", "AK": "us/alaska", "AZ": "us/arizona", "AR": "us/arkansas", "CA": "us/california",
+              "CO": "us/colorado", "CT": "us/connecticut", "DE": "us/delaware", "DC": "us/district-of-columbia",
+              "FL": "us/florida", "GA": "us/georgia", "HI": "us/hawaii", "ID": "us/idaho", "IL": "us/illinois",
+              "IN": "us/indiana", "IA": "us/iowa", "KS": "us/kansas", "KY": "us/kentucky", "LA": "us/louisiana",
+              "ME": "us/maine", "MD": "us/maryland", "MA": "us/massachusetts", "MI": "us/michigan", "MN": "us/minnesota",
+              "MS": "us/mississippi", "MO": "us/missouri", "MT": "us/montana", "NE": "us/nebraska", "NV": "us/nevada",
+              "NH": "us/new-hampshire", "NJ": "us/new-jersey", "NM": "us/new-mexico", "NY": "us/new-york",
+              "NC": "us/north-carolina", "ND": "us/north-dakota", "OH": "us/ohio", "OK": "us/oklahoma", "OR": "us/oregon",
+              "PA": "us/pennsylvania", "RI": "us/rhode-island", "SC": "us/south-carolina", "SD": "us/south-dakota",
+              "TN": "us/tennessee", "TX": "us/texas", "UT": "us/utah", "VT": "us/vermont", "VA": "us/virginia",
+              "WA": "us/washington", "WV": "us/west-virginia", "WI": "us/wisconsin", "WY": "us/wyoming",
+              "PR": "us/puerto-rico",
+              # Canada
+              "AB": "canada/alberta", "BC": "canada/british-columbia", "MB": "canada/manitoba",
+              "NB": "canada/new-brunswick", "NL": "canada/newfoundland-and-labrador",
+              "NT": "canada/northwest-territories", "NS": "canada/nova-scotia", "NU": "canada/nunavut",
+              "ON": "canada/ontario", "PE": "canada/prince-edward-island", "QC": "canada/quebec",
+              "SK": "canada/saskatchewan", "YT": "canada/yukon",
           }
 
           # Chains where an ATM inside is the usual thing (names and brands, lower
@@ -350,7 +402,7 @@ jobs:
               if len(sys.argv) == 3 and sys.argv[1] == "--slug":
                   slug = SLUGS.get(sys.argv[2].upper())
                   if not slug:
-                      sys.exit(f"Unknown state code {sys.argv[2]}")
+                      sys.exit(f"Unknown state or province code {sys.argv[2]}")
                   print(slug)
               elif len(sys.argv) == 4:
                   main(sys.argv[1].upper(), sys.argv[2], sys.argv[3])
@@ -358,24 +410,55 @@ jobs:
                   sys.exit(__doc__)
           PY
 
-      - name: Build and upload each state
+      - name: Build and upload ${{ matrix.code }}
         env:
-          STATES: ${{ inputs.states || 'CA' }}
+          CODE: ${{ matrix.code }}
         run: |
           set -euo pipefail
           retry() { for i in 1 2 3 4 5; do "$@" && return 0; echo "Retrying ($i)…"; sleep 20; done; return 1; }
-          for code in $(echo "$STATES" | tr ',' ' '); do
-            code=$(echo "$code" | tr '[:lower:]' '[:upper:]')
-            slug=$(/tmp/osm/bin/python -I build_atms.py --slug "$code")
-            echo "::group::$code ($slug)"
-            retry curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o state.osm.pbf \
-              "https://download.geofabrik.de/north-america/us/$slug-latest.osm.pbf"
-            ls -la state.osm.pbf
-            /tmp/osm/bin/python -I build_atms.py "$code" state.osm.pbf "atms-$code.json"
-            ls -la "atms-$code.json"
-            retry gh release upload atms "atms-$code.json" -R "$REPO" --clobber
-            counts=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); c=d['counts']; print(f\"{len(d['atms'])} ATMs ({c['mapped']} mapped, {c['said']} said by the place, {c['likely']} likely)\")" "atms-$code.json")
-            echo "**$code:** $counts" >> "$GITHUB_STEP_SUMMARY"
-            rm -f state.osm.pbf
-            echo "::endgroup::"
-          done
+          slug=$(/tmp/osm/bin/python -I build_atms.py --slug "$CODE")
+          retry curl -fSL --retry 5 --retry-all-errors --retry-delay 20 -o state.osm.pbf \
+            "https://download.geofabrik.de/north-america/$slug-latest.osm.pbf"
+          ls -la state.osm.pbf
+          /tmp/osm/bin/python -I build_atms.py "$CODE" state.osm.pbf "atms-$CODE.json"
+          ls -la "atms-$CODE.json"
+          retry gh release upload atms "atms-$CODE.json" -R "$REPO" --clobber
+          counts=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); c=d['counts']; print(f\"{len(d['atms'])} ATMs ({c['mapped']} mapped, {c['said']} said by the place, {c['likely']} likely)\")" "atms-$CODE.json")
+          echo "**$CODE:** $counts" >> "$GITHUB_STEP_SUMMARY"
+
+  index:
+    # After the states (even if one failed): the list of states, their
+    # counts and areas, from every state file on the release.
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Make the index
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh release download atms -R "$REPO" -p 'atms-??.json' -D assets --clobber
+          python3 - <<'PY'
+          import datetime, glob, json, os
+          states = {}
+          for path in sorted(glob.glob("assets/atms-??.json")):
+              data = json.load(open(path))
+              rows = data.get("atms") or []
+              if not rows:
+                  continue
+              lats = [row[0] for row in rows]
+              lons = [row[1] for row in rows]
+              states[data["state"]] = {
+                  "count": len(rows),
+                  "updated": data.get("updated", ""),
+                  "bbox": [round(min(lats), 3), round(min(lons), 3), round(max(lats), 3), round(max(lons), 3)],
+              }
+          json.dump({"updated": datetime.date.today().isoformat(), "states": states},
+                    open("atms-index.json", "w"), separators=(",", ":"))
+          total = sum(state["count"] for state in states.values())
+          print(f"{len(states)} states, {total} ATMs")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"**Index:** {len(states)} states, {total} ATMs\n")
+          PY
+          gh release upload atms atms-index.json -R "$REPO" --clobber
